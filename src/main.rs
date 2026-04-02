@@ -1,17 +1,12 @@
-mod apply;
-mod changelog;
-mod cli;
-mod connector;
-mod credentials;
-mod delta;
-mod devices;
-mod exit_codes;
-mod git_ops;
-mod lockfile;
-mod normalize;
-mod orchestrator;
-mod retrieval;
-mod summary;
+use aycfgapply::cli;
+use aycfgapply::connector;
+use aycfgapply::credentials;
+use aycfgapply::devices;
+use aycfgapply::exit_codes;
+use aycfgapply::git_ops;
+use aycfgapply::lockfile;
+use aycfgapply::orchestrator;
+use aycfgapply::summary;
 
 use clap::Parser;
 use indexmap::IndexMap;
