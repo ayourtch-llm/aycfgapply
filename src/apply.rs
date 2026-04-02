@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use crate::changelog::{write_changelog, ChangeLogParams};
 use crate::cli::ConnectionType;
 use crate::connector::{ChangeSafety, DeviceConnector};
-use crate::normalize::{normalize_config, normalize_target_config};
+use crate::normalize::{normalize_config, normalize_target_config, validate_target_config};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -208,7 +208,17 @@ pub async fn process_application_batch(
     for change in changes {
         let serial = &change.serial;
 
-        // Step 1: Empty delta → already matches, skip
+        // Step 1a: Validate target config — skip with warning if invalid
+        if !validate_target_config(&change.target_config) {
+            warn!("Target config for {serial} failed validation — skipping");
+            results.push(ApplyResult::Skipped {
+                serial: serial.clone(),
+                reason: "target config failed validation".to_string(),
+            });
+            continue;
+        }
+
+        // Step 1b: Empty delta → already matches, skip
         if change.delta.trim().is_empty() {
             info!("No changes needed for {serial}");
             results.push(ApplyResult::Skipped {
@@ -237,7 +247,9 @@ pub async fn process_application_batch(
 
         // Step 3: Write changelog
         if let Some(changes_dir) = opts.changes_dir {
-            let params = make_changelog_params(change);
+            let mut params = make_changelog_params(change);
+            // B2: enforce dry_run from opts so the log always reflects actual run mode
+            params.dry_run = opts.dry_run;
             match write_changelog(changes_dir, serial, &params) {
                 Ok(path) => info!("Wrote changelog for {serial}: {}", path.display()),
                 Err(e) => warn!("Failed to write changelog for {serial}: {e}"),
@@ -522,6 +534,39 @@ mod tests {
     }
 
     // ── process_application_batch ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_batch_invalid_target_config_is_skipped() {
+        let connector = MockDeviceConnector::always_fail(); // should never be called
+        // Empty target config fails validate_target_config
+        let change = make_change("FCW1", "10.0.0.1", "hostname R2\n", "", "hostname R1\n");
+        let opts = BatchOptions {
+            interactive: false,
+            dry_run: false,
+            changes_dir: None,
+            safety: ChangeSafety::None,
+            conntype: conn_type(),
+            username: "u",
+            password: "p",
+            connect_timeout: Duration::from_secs(5),
+            cmd_timeout: Duration::from_secs(5),
+        };
+        let results = process_application_batch(
+            &[change],
+            &connector,
+            &opts,
+            &dummy_changelog_params,
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        match &results[0] {
+            ApplyResult::Skipped { reason, .. } => {
+                assert!(reason.contains("target config failed validation"), "reason: {reason}");
+            }
+            other => panic!("Expected Skipped, got {:?}", other),
+        }
+    }
 
     #[tokio::test]
     async fn test_batch_empty_delta_is_skipped() {

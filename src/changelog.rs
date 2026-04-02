@@ -43,48 +43,58 @@ pub struct ChangeLogParams {
 pub fn generate_changelog(params: &ChangeLogParams) -> String {
     let mut out = String::new();
 
+    // Line 1: header
+    out.push_str("! aycfgapply change log\n");
+
+    // Line 2 (optional): dry-run marker
     if params.dry_run {
-        out.push_str("! DRY RUN — not applied to device\n");
+        out.push_str("! DRY RUN \u{2014} not applied to device\n");
     }
 
-    out.push_str(&format!("! serial: {}\n", params.serial));
+    // Date with millis in UTC
+    let now = Utc::now();
+    out.push_str(&format!(
+        "! Date: {}\n",
+        now.format("%Y-%m-%d %H:%M:%S%.3f UTC")
+    ));
+
+    out.push_str(&format!("! Serial: {}\n", params.serial));
 
     if let Some(ref hostname) = params.hostname {
-        out.push_str(&format!("! hostname: {hostname}\n"));
+        out.push_str(&format!("! Hostname: {hostname}\n"));
     }
 
-    out.push_str(&format!("! ip: {}\n", params.ip));
-    out.push_str(&format!("! mode: {}\n", params.mode));
-    out.push_str(&format!("! rebuild-interfaces: {}\n", params.rebuild));
-    out.push_str(&format!("! bounce-interfaces: {}\n", params.bounce));
-    out.push_str(&format!("! safety: {}\n", params.safety));
+    out.push_str(&format!("! IP: {}\n", params.ip));
 
     // Target repo metadata
-    out.push_str(&format!("! target-repo: {}\n", params.target_repo_path));
-    out.push_str(&format!("! target-branch: {}\n", params.target_branch));
+    out.push_str(&format!("! Target configs repo: {}\n", params.target_repo_path));
+    out.push_str(&format!("! Target branch: {}\n", params.target_branch));
+    let target_first_line = params.target_commit_message.lines().next().unwrap_or("");
     out.push_str(&format!(
-        "! target-commit: {}\n",
+        "! Target commit: {} (\"{target_first_line}\")\n",
         params.target_commit_oid
-    ));
-    out.push_str(&format!(
-        "! target-commit-message: {}\n",
-        params.target_commit_message.lines().next().unwrap_or("")
     ));
 
     // Current repo metadata
-    out.push_str(&format!("! current-repo: {}\n", params.current_repo_path));
-    out.push_str(&format!("! current-branch: {}\n", params.current_branch));
+    out.push_str(&format!("! Current configs repo: {}\n", params.current_repo_path));
+    out.push_str(&format!("! Current branch: {}\n", params.current_branch));
+    let current_first_line = params.current_commit_message.lines().next().unwrap_or("");
     out.push_str(&format!(
-        "! current-commit: {}\n",
+        "! Current commit: {} (\"{current_first_line}\")\n",
         params.current_commit_oid
     ));
-    out.push_str(&format!(
-        "! current-commit-message: {}\n",
-        params.current_commit_message.lines().next().unwrap_or("")
-    ));
 
-    // Blank separator before delta
-    out.push('\n');
+    out.push_str(&format!("! Mode: {}\n", params.mode));
+    out.push_str(&format!(
+        "! Delta options: rebuild_changed_interfaces={}, bounce_changed_interfaces={}\n",
+        params.rebuild, params.bounce
+    ));
+    out.push_str(&format!("! Safety: {}\n", params.safety));
+
+    // Blank comment line separator
+    out.push_str("!\n");
+
+    // Delta content (no ! prefix)
     out.push_str(&params.delta);
 
     // Ensure trailing newline
@@ -158,17 +168,27 @@ mod tests {
     // ── generate_changelog ────────────────────────────────────────────────────
 
     #[test]
+    fn test_changelog_first_line_header() {
+        let p = sample_params(false);
+        let out = generate_changelog(&p);
+        assert!(
+            out.starts_with("! aycfgapply change log\n"),
+            "first line should be header:\n{out}"
+        );
+    }
+
+    #[test]
     fn test_changelog_contains_serial() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! serial: FCW2145L0AB"), "missing serial in:\n{out}");
+        assert!(out.contains("! Serial: FCW2145L0AB"), "missing serial in:\n{out}");
     }
 
     #[test]
     fn test_changelog_contains_hostname() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! hostname: router1"), "missing hostname in:\n{out}");
+        assert!(out.contains("! Hostname: router1"), "missing hostname in:\n{out}");
     }
 
     #[test]
@@ -176,21 +196,21 @@ mod tests {
         let mut p = sample_params(false);
         p.hostname = None;
         let out = generate_changelog(&p);
-        assert!(!out.contains("! hostname:"), "unexpected hostname line in:\n{out}");
+        assert!(!out.contains("! Hostname:"), "unexpected hostname line in:\n{out}");
     }
 
     #[test]
     fn test_changelog_contains_ip() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! ip: 192.168.1.1"), "missing ip in:\n{out}");
+        assert!(out.contains("! IP: 192.168.1.1"), "missing ip in:\n{out}");
     }
 
     #[test]
     fn test_changelog_contains_mode() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! mode: direct"), "missing mode in:\n{out}");
+        assert!(out.contains("! Mode: direct"), "missing mode in:\n{out}");
     }
 
     #[test]
@@ -198,7 +218,7 @@ mod tests {
         let mut p = sample_params(false);
         p.mode = "cursor (step 3 of 7)".to_string();
         let out = generate_changelog(&p);
-        assert!(out.contains("! mode: cursor (step 3 of 7)"), "wrong mode in:\n{out}");
+        assert!(out.contains("! Mode: cursor (step 3 of 7)"), "wrong mode in:\n{out}");
     }
 
     #[test]
@@ -207,15 +227,17 @@ mod tests {
         p.rebuild = true;
         p.bounce = false;
         let out = generate_changelog(&p);
-        assert!(out.contains("! rebuild-interfaces: true"), "rebuild flag:\n{out}");
-        assert!(out.contains("! bounce-interfaces: false"), "bounce flag:\n{out}");
+        assert!(
+            out.contains("! Delta options: rebuild_changed_interfaces=true, bounce_changed_interfaces=false"),
+            "delta options line:\n{out}"
+        );
     }
 
     #[test]
     fn test_changelog_safety_none() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! safety: none"), "safety line:\n{out}");
+        assert!(out.contains("! Safety: none"), "safety line:\n{out}");
     }
 
     #[test]
@@ -223,7 +245,7 @@ mod tests {
         let mut p = sample_params(false);
         p.safety = "delayed-reload 5m".to_string();
         let out = generate_changelog(&p);
-        assert!(out.contains("! safety: delayed-reload 5m"), "safety:\n{out}");
+        assert!(out.contains("! Safety: delayed-reload 5m"), "safety:\n{out}");
     }
 
     #[test]
@@ -232,7 +254,7 @@ mod tests {
         let oid = "a".repeat(40);
         let out = generate_changelog(&p);
         assert!(
-            out.contains(&format!("! target-commit: {oid}")),
+            out.contains(&format!("! Target commit: {oid} (")),
             "full OID missing in:\n{out}"
         );
     }
@@ -243,7 +265,7 @@ mod tests {
         let oid = "b".repeat(40);
         let out = generate_changelog(&p);
         assert!(
-            out.contains(&format!("! current-commit: {oid}")),
+            out.contains(&format!("! Current commit: {oid} (")),
             "full OID missing in:\n{out}"
         );
     }
@@ -252,10 +274,10 @@ mod tests {
     fn test_changelog_commit_message_first_line_only() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        // Only first line of commit message should appear
+        // Only first line of commit message should appear, in quoted form
         assert!(
-            out.contains("! target-commit-message: Update interface config"),
-            "first line only:\n{out}"
+            out.contains("(\"Update interface config\")"),
+            "first line only in quotes:\n{out}"
         );
         assert!(
             !out.contains("Some body"),
@@ -267,9 +289,12 @@ mod tests {
     fn test_changelog_dry_run_header_present() {
         let p = sample_params(true);
         let out = generate_changelog(&p);
+        // First line is the header, second line is DRY RUN
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "! aycfgapply change log", "first line:\n{out}");
         assert!(
-            out.starts_with("! DRY RUN"),
-            "dry-run header should be first line:\n{out}"
+            lines.get(1).map(|l| l.contains("DRY RUN")).unwrap_or(false),
+            "dry-run header should be second line:\n{out}"
         );
     }
 
@@ -284,10 +309,10 @@ mod tests {
     fn test_changelog_delta_appears_after_metadata() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        // Find the position of the last metadata line and the delta
+        // Find the position of the separator line and the delta
         let delta_pos = out.find("hostname R2").expect("delta not found");
-        let meta_pos = out.find("! current-commit-message:").expect("meta not found");
-        assert!(delta_pos > meta_pos, "delta should appear after metadata");
+        let separator_pos = out.find("\n!\n").expect("separator not found");
+        assert!(delta_pos > separator_pos, "delta should appear after separator");
     }
 
     #[test]
@@ -301,16 +326,31 @@ mod tests {
     fn test_changelog_contains_target_repo_and_branch() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! target-repo: /repo/target"), "target-repo:\n{out}");
-        assert!(out.contains("! target-branch: main"), "target-branch:\n{out}");
+        assert!(out.contains("! Target configs repo: /repo/target"), "target-repo:\n{out}");
+        assert!(out.contains("! Target branch: main"), "target-branch:\n{out}");
     }
 
     #[test]
     fn test_changelog_contains_current_repo_and_branch() {
         let p = sample_params(false);
         let out = generate_changelog(&p);
-        assert!(out.contains("! current-repo: /repo/current"), "current-repo:\n{out}");
-        assert!(out.contains("! current-branch: current-latest"), "current-branch:\n{out}");
+        assert!(out.contains("! Current configs repo: /repo/current"), "current-repo:\n{out}");
+        assert!(out.contains("! Current branch: current-latest"), "current-branch:\n{out}");
+    }
+
+    #[test]
+    fn test_changelog_contains_date_line() {
+        let p = sample_params(false);
+        let out = generate_changelog(&p);
+        assert!(out.contains("! Date: "), "date line missing:\n{out}");
+        assert!(out.contains(" UTC"), "UTC marker missing in date:\n{out}");
+    }
+
+    #[test]
+    fn test_changelog_blank_comment_separator() {
+        let p = sample_params(false);
+        let out = generate_changelog(&p);
+        assert!(out.contains("\n!\n"), "blank comment separator line missing:\n{out}");
     }
 
     // ── write_changelog ───────────────────────────────────────────────────────
@@ -365,7 +405,11 @@ mod tests {
         let p = sample_params(true);
         let path = write_changelog(dir.path(), "FCW1", &p).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.starts_with("! DRY RUN"), "dry-run flag in file:\n{content}");
+        assert!(content.contains("DRY RUN"), "dry-run flag in file:\n{content}");
+        assert!(
+            content.starts_with("! aycfgapply change log\n"),
+            "header should be first line:\n{content}"
+        );
     }
 
     #[test]
