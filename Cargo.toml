@@ -3,6 +3,14 @@ name = "aycfgapply"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "aycfgapply"
+path = "src/main.rs"
+
+[[bin]]
+name = "aycfginit"
+path = "src/bin/aycfginit.rs"
+
 [dependencies]
 aycicdiff = { path = "../aycicdiff" }
 aycallhome = { path = "../aycallhome" }

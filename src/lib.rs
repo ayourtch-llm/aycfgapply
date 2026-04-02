@@ -10,6 +10,7 @@ pub mod delta;
 pub mod devices;
 pub mod exit_codes;
 pub mod git_ops;
+pub mod init;
 pub mod lockfile;
 pub mod normalize;
 pub mod orchestrator;
