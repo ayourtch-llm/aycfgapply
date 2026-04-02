@@ -195,6 +195,30 @@ impl DeviceSession for MockDeviceSession {
 }
 
 // ---------------------------------------------------------------------------
+// NoOpConnector: always fails — placeholder until the real SSH connector lands
+// ---------------------------------------------------------------------------
+
+/// A [`DeviceConnector`] that always returns a "not connected" error.
+/// Used in `main()` until the real SSH connector (ayclic) is available as a
+/// dependency.
+pub struct NoOpConnector;
+
+#[async_trait]
+impl DeviceConnector for NoOpConnector {
+    async fn connect(
+        &self,
+        _target: &str,
+        _conntype: ConnectionType,
+        _username: &str,
+        _password: &str,
+        _connect_timeout: Duration,
+        _cmd_timeout: Duration,
+    ) -> Result<Box<dyn DeviceSession>> {
+        Err("NoOpConnector: real SSH connector not yet wired (future ayclic dependency)".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

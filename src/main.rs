@@ -5,14 +5,19 @@ mod connector;
 mod credentials;
 mod delta;
 mod devices;
+mod exit_codes;
 mod git_ops;
 mod lockfile;
 mod normalize;
 mod orchestrator;
 mod retrieval;
+mod summary;
 
 use clap::Parser;
+use indexmap::IndexMap;
+use orchestrator::RunSummary;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tracing::info;
 
 /// Global storage for the lockfile path so the signal handler can remove it.
@@ -36,12 +41,14 @@ fn register_signal_handler() {
         if let Some(path) = LOCK_PATH.get() {
             let _ = std::fs::remove_file(path);
         }
+        eprintln!("Interrupted, cleaning up...");
         std::process::exit(130);
     })
     .expect("Failed to register signal handler");
 }
 
-fn run() -> Result<(), (String, i32)> {
+/// Async inner function so we can use `.await` with the orchestrator.
+async fn run_async() -> Result<(), (String, i32)> {
     let cli = cli::Cli::parse();
 
     // Initialize tracing early so subsequent messages go to the right place.
@@ -49,30 +56,133 @@ fn run() -> Result<(), (String, i32)> {
 
     // Validate flag combinations.
     cli::validate_flags(&cli)
-        .map_err(|e| (e.to_string(), 4))?;
+        .map_err(|e| (e.to_string(), exit_codes::EXIT_FATAL))?;
 
     // Acquire lockfile before doing any real work.
     let lock = lockfile::acquire_lock(&cli.current_configs, cli.force)
-        .map_err(|e| (e, 4))?;
+        .map_err(|e| (e, exit_codes::EXIT_FATAL))?;
 
     // Store the lockfile path for the signal handler before registering it.
     let _ = LOCK_PATH.set(lock.path().to_path_buf());
     register_signal_handler();
 
     // Resolve credentials (CLI/env already resolved by Clap; prompt if still missing).
-    let _credentials = credentials::resolve_credentials(cli.username, cli.password)
-        .map_err(|e| (e, 4))?;
+    let credentials = credentials::resolve_credentials(cli.username.clone(), cli.password.clone())
+        .map_err(|e| (e, exit_codes::EXIT_FATAL))?;
 
     info!("aycfgapply initialized");
-    println!("aycfgapply initialized");
+
+    // ── Step 6 (Phase 0): Open repositories ──────────────────────────────────
+    let target_repo = git_ops::open_repo(std::path::Path::new(&cli.target_configs))
+        .map_err(|e| (e.to_string(), exit_codes::EXIT_FATAL))?;
+    let current_repo = git_ops::open_repo(std::path::Path::new(&cli.current_configs))
+        .map_err(|e| (e.to_string(), exit_codes::EXIT_FATAL))?;
+
+    // ── Step 7 (Phase 0): Validate that required branches exist ──────────────
+    git_ops::validate_branch_exists(&target_repo, &cli.target_latest_branch)
+        .map_err(|e| (e.to_string(), exit_codes::EXIT_FATAL))?;
+    git_ops::validate_branch_exists(&current_repo, &cli.current_latest_branch)
+        .map_err(|e| (e.to_string(), exit_codes::EXIT_FATAL))?;
+
+    // ── Step 8 (Phase 0): Load device registry ───────────────────────────────
+    // TODO: actual device registry loading requires aycallhome::try_load_devices_ordered
+    // which is a future dependency not yet available. For now we use an empty map;
+    // the orchestrator handles an empty device map gracefully (all devices skipped →
+    // exit code 0).
+    //
+    // When aycallhome is added as a dependency, replace this block with:
+    //   let device_map = load_device_registry(&cli.device_urls).await?;
+    let device_map: IndexMap<String, devices::Device> = IndexMap::new();
+
+    // ── Build OrchestratorConfig from CLI args ────────────────────────────────
+    let orch_config = orchestrator::OrchestratorConfig {
+        target_configs_path: std::path::PathBuf::from(&cli.target_configs),
+        current_configs_path: std::path::PathBuf::from(&cli.current_configs),
+        target_latest_branch: cli.target_latest_branch.clone(),
+        current_latest_branch: cli.current_latest_branch.clone(),
+        target_cursor_branch: cli.target_cursor_branch.clone(),
+        direct: cli.direct,
+        trust_current_configs: cli.trust_current_configs,
+        retrieve_only: cli.retrieve_only,
+        check_all_devices: cli.check_all_devices,
+        dry_run: cli.dry_run,
+        interactive: cli.interactive,
+        stop_on_adhoc_changes: cli.stop_on_adhoc_changes,
+        prefer_ipv4: cli.prefer_ipv4,
+        connection_type: cli.connection_type.clone(),
+        username: credentials.username,
+        password: credentials.password,
+        connect_timeout: Duration::from_secs(cli.connect_timeout),
+        cmd_timeout: Duration::from_secs(cli.cmd_timeout),
+        rules_file: cli.rules_file.as_ref().map(std::path::PathBuf::from),
+        rebuild_interfaces: cli.rebuild_interfaces,
+        bounce_interfaces: cli.bounce_interfaces,
+        safety_reload: cli.safety_reload,
+        changes_dir: cli.changes_dir.as_ref().map(std::path::PathBuf::from),
+        batch_size: cli.batch_size,
+        only_devices: cli.only_devices.clone(),
+        skip_devices: cli.skip_devices.clone(),
+    };
+
+    // ── Run the orchestrator ──────────────────────────────────────────────────
+    // Use a no-op connector — the real SSH connector depends on ayclic which is
+    // a future dependency. When wired up, replace with the real connector.
+    let connector = connector::NoOpConnector;
+    let orch_result = orchestrator::run_orchestrator(
+        orch_config,
+        &connector,
+        device_map,
+        &target_repo,
+        &current_repo,
+    )
+    .await;
+
+    // ── Print summary and determine exit code ─────────────────────────────────
+    let exit_code = match &orch_result {
+        Ok(run_summary) => {
+            let summary_text = summary::format_summary(run_summary);
+            print!("{summary_text}");
+            exit_codes::determine_exit_code(run_summary, None)
+        }
+        Err(orch_err) => {
+            // On AdhocChangesDetected we still want to show a summary.
+            // For other errors we just report and exit.
+            match orch_err {
+                orchestrator::OrchestratorError::AdhocChangesDetected(serials) => {
+                    eprintln!(
+                        "Stopping: ad-hoc changes detected on: {}",
+                        serials.join(", ")
+                    );
+                }
+                _ => {
+                    eprintln!("Fatal error: {orch_err}");
+                }
+            }
+            exit_codes::determine_exit_code(&RunSummary::default(), Some(orch_err))
+        }
+    };
 
     // `lock` is dropped here, removing the lockfile before process::exit is called.
+    drop(lock);
+
+    if exit_code != 0 {
+        // Use a sentinel error to carry the exit code out.
+        return Err((String::new(), exit_code));
+    }
     Ok(())
+}
+
+fn run() -> Result<(), (String, i32)> {
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| (format!("Failed to start async runtime: {e}"), exit_codes::EXIT_FATAL))?;
+    rt.block_on(run_async())
 }
 
 fn main() {
     if let Err((msg, code)) = run() {
-        eprintln!("Error: {msg}");
+        if !msg.is_empty() {
+            eprintln!("Error: {msg}");
+        }
         std::process::exit(code);
     }
 }
