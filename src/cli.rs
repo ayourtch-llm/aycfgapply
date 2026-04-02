@@ -168,8 +168,16 @@ impl std::fmt::Display for ValidationError {
     }
 }
 
+impl std::error::Error for ValidationError {}
+
 /// Validate flag combinations. Returns Err with a human-readable message on invalid combos.
 pub fn validate_flags(cli: &Cli) -> Result<(), ValidationError> {
+    if cli.batch_size < 1 {
+        return Err(ValidationError(
+            "--batch-size must be >= 1".into(),
+        ));
+    }
+
     if cli.trust_current_configs && cli.stop_on_adhoc_changes {
         return Err(ValidationError(
             "--trust-current-configs and --stop-on-adhoc-changes are incompatible: \
@@ -334,6 +342,28 @@ mod tests {
     }
 
     // --- RED: validation tests ---
+
+    #[test]
+    fn test_validate_batch_size_zero_rejected() {
+        // batch_size=0: clap parses it fine (it's a usize), validation must reject it.
+        let mut cli = parse(&[]).unwrap();
+        cli.batch_size = 0;
+        let err = validate_flags(&cli).unwrap_err();
+        assert!(err.0.contains("--batch-size"));
+    }
+
+    #[test]
+    fn test_validate_batch_size_one_ok() {
+        let cli = parse(&["--batch-size", "1"]).unwrap();
+        assert!(validate_flags(&cli).is_ok());
+    }
+
+    #[test]
+    fn test_validation_error_implements_std_error() {
+        // Compile-time check: ValidationError must be usable as &dyn std::error::Error.
+        let e = ValidationError("oops".into());
+        let _: &dyn std::error::Error = &e;
+    }
 
     #[test]
     fn test_validate_trust_with_stop_on_adhoc() {

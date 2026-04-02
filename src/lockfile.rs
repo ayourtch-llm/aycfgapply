@@ -66,38 +66,52 @@ fn format_lockfile(pid: u32, now: &DateTime<Utc>) -> String {
 
 /// Acquire the lockfile in `current_configs_dir`.
 ///
-/// - If the lockfile does not exist: create it, return a `LockGuard`.
+/// - If the lockfile does not exist: create it atomically, return a `LockGuard`.
 /// - If it exists and `force` is false: return an error with PID/timestamp from the file.
 /// - If it exists and `force` is true: overwrite it, return a `LockGuard`.
 pub fn acquire_lock(current_configs_dir: &str, force: bool) -> Result<LockGuard, String> {
-    let path = lock_path(current_configs_dir);
+    use std::fs::OpenOptions;
+    use std::io::Write;
 
-    if path.exists() && !force {
-        let content = std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| "<unreadable>".into());
-        let info = parse_lockfile(&content);
-        return Err(match info {
-            Some(i) => format!(
-                "Lockfile exists: {} (PID: {}, Timestamp: {}). Use --force to override.",
-                path.display(),
-                i.pid,
-                i.timestamp
-            ),
-            None => format!(
-                "Lockfile exists: {} (could not parse contents). Use --force to override.",
-                path.display()
-            ),
-        });
-    }
+    let path = lock_path(current_configs_dir);
 
     let pid = std::process::id();
     let now = Utc::now();
     let content = format_lockfile(pid, &now);
 
-    std::fs::write(&path, &content)
-        .map_err(|e| format!("Failed to create lockfile {}: {e}", path.display()))?;
+    if force {
+        // --force: overwrite unconditionally.
+        std::fs::write(&path, &content)
+            .map_err(|e| format!("Failed to create lockfile {}: {e}", path.display()))?;
+        return Ok(LockGuard::new(path));
+    }
 
-    Ok(LockGuard::new(path))
+    // Atomically create-if-not-exists to avoid TOCTOU race.
+    match OpenOptions::new().create_new(true).write(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("Failed to write lockfile {}: {e}", path.display()))?;
+            Ok(LockGuard::new(path))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read_to_string(&path)
+                .unwrap_or_else(|_| "<unreadable>".into());
+            let info = parse_lockfile(&existing);
+            Err(match info {
+                Some(i) => format!(
+                    "Lockfile exists: {} (PID: {}, Timestamp: {}). Use --force to override.",
+                    path.display(),
+                    i.pid,
+                    i.timestamp
+                ),
+                None => format!(
+                    "Lockfile exists: {} (could not parse contents). Use --force to override.",
+                    path.display()
+                ),
+            })
+        }
+        Err(e) => Err(format!("Failed to create lockfile {}: {e}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +150,18 @@ mod tests {
     #[test]
     fn test_parse_lockfile_missing_timestamp() {
         let content = "PID: 42\n";
+        assert!(parse_lockfile(content).is_none());
+    }
+
+    #[test]
+    fn test_parse_lockfile_garbage_content() {
+        let content = "this is complete garbage\nno fields at all\n!!!@@@###\n";
+        assert!(parse_lockfile(content).is_none());
+    }
+
+    #[test]
+    fn test_parse_lockfile_pid_not_a_number() {
+        let content = "PID: notanumber\nTimestamp: 2024-01-15T10:30:00+00:00\n";
         assert!(parse_lockfile(content).is_none());
     }
 
