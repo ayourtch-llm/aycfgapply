@@ -56,6 +56,7 @@ Optional:
   --cmd-timeout <SECS>            Command execution timeout [default: 30]
   --changes-dir <DIR>             Directory to store applied change logs
                                   (one file per device per application)
+  --log-level <LEVEL>             Logging verbosity: error, warn, info, debug, trace [default: info]
   --dry-run                       Compute and display deltas without applying
 
 Credential resolution order: CLI flags → environment variables → interactive prompt.
@@ -150,10 +151,14 @@ to recover.
      device contact, so we never end up stuck mid-way through a non-linear history.
 
 8. **Load device registry**:
-   - Fetch device data from each `--device-urls` URL using `aycallhome::load_devices_ordered()`
-   - If **all** URLs fail, exit with error (code 4) — cannot proceed without device IPs
-   - Merge using newest-`last_seen` strategy (same as `AddressMapCache`).
+   - Fetch device data from each `--device-urls` URL using `aycallhome::try_load_devices_ordered()`
+   - For each URL: if it returns `Err`, log a warning and mark as failed.
+     If it returns `Ok(map)`, use the map (even if empty — that's a valid registry).
+   - If **all** URLs returned `Err`, exit with error (code 4) — cannot proceed without device IPs
+   - Merge successful results using newest-`last_seen()` strategy (same as `AddressMapCache`).
      Tie-break on equal timestamps: last URL wins (deterministic).
+     When merging, the **entire** `Device` record from the winning source is used —
+     individual fields are not merged across sources.
    - Result: serial → Device map (direct lookup by filename)
 
 9. **Discover target configs**:
@@ -169,8 +174,11 @@ to recover.
     - Else: diff `target-cursor-branch` (target) vs `current-latest-branch` (current)
     - The diff uses **blob OID comparison** (not content diff) for efficiency
     - For each `.cfg` file with a different blob OID, that device needs changes
-    - If `--check-all-devices`: the device set expands to ALL reachable target devices
-      (not just those with diffs). Otherwise, only devices in the change set are contacted.
+    - Two named device sets are derived from the change set:
+      - **Retrieval set** (Phase 1): devices in the change set, or ALL reachable target
+        devices if `--check-all-devices`. These devices are contacted for config retrieval.
+      - **Application set** (Phase 2): only devices in the change set. These devices
+        receive delta application.
 
 **Note on first run**: When the cursor branch is newly created (pointing at `target-latest-branch`),
 cursor == latest, so the diff covers the full gap between target-latest and current-latest.
@@ -184,8 +192,8 @@ are used as-is for delta computation and no device connections are opened in thi
 Note: `show_version` will not be available for aycicdiff — delta computation may be slightly
 suboptimal for platform-specific defaults. This is a documented limitation.
 
-11. **Process device set in batches** (batch size = `--batch-size`, parallel within batch):
-    - For up to N devices concurrently:
+11. **Process retrieval set in batches** (batch size = `--batch-size`, parallel within batch):
+    - For up to N devices from the retrieval set concurrently:
       a. **Connect** via `CiscoIosConn::with_timeouts()` using resolved credentials.
          Address selection: prefer IPv6 (`last_ipv6`), fall back to IPv4 (`last_ipv4`).
          If `--prefer-ipv4` is set, reverse the preference.
@@ -207,13 +215,15 @@ suboptimal for platform-specific defaults. This is a documented limitation.
     - Commit newly retrieved configs (if any): `"Retrieve initial configs from devices: <device-list>"`
     - Commit ad-hoc changes (if any): `"Record ad-hoc on-device changes: <device-list>"`
     - Commits use the system git config for author/committer identity.
+      If `user.name` / `user.email` are not configured, fall back to
+      `aycfgapply` / `aycfgapply@localhost`.
 
 13. **If `--retrieve-only`**: print summary and exit (exit code 0). No delta computation.
 
 ### Phase 2: Write — Delta Computation and Application
 
-14. **Process devices in batches** (batch size = `--batch-size`, parallel within batch):
-    - For up to N devices from the change set, process concurrently:
+14. **Process application set in batches** (batch size = `--batch-size`, parallel within batch):
+    - For up to N devices from the application set, process concurrently:
       a. Read target config from target-configs repo (at `target-cursor-branch`,
          or `target-latest-branch` if `--direct`)
       b. Read current config from current-configs repo (at `current-latest-branch`,
@@ -221,8 +231,8 @@ suboptimal for platform-specific defaults. This is a documented limitation.
       c. Derive hostname: parse `hostname <name>` line from current config;
          fall back to `Device.hostname` from registry if parsing fails
       d. Call `aycicdiff::generate_delta()` or `generate_delta_with_rules()`:
-         - `running_config` = current config (normalized)
-         - `target_config` = target config
+         - `running_config` = current config (**raw** — aycicdiff handles its own parsing)
+         - `target_config` = target config (**raw**)
          - `show_version` = cached output from Phase 1 (or None if `--trust-current-configs`)
          - `options` = DeltaOptions { rebuild_changed_interfaces, bounce_changed_interfaces }
       e. If delta is empty → device already matches, skip
@@ -253,8 +263,18 @@ suboptimal for platform-specific defaults. This is a documented limitation.
 
 15. **Commit batch results**:
     - After each batch, commit changed files in current-configs to `current-latest-branch`
-    - Message: `"Apply config changes: <device-list>"`
-    - Device list uses full serial numbers. If >20 devices, truncate with `"... and N more"`.
+    - Commit message format:
+      - **Subject line** (≤72 chars): `"Apply config changes (N devices)"`
+      - **Body**: full serial numbers, one per line. If >20 devices, truncate with
+        `"... and N more"`.
+      - Example:
+        ```
+        Apply config changes (3 devices)
+
+        FCW2145L0AB
+        FCW2145L0CD
+        FOC1234X5YZ
+        ```
 
 16. **Single pass**: Each cursor position gets exactly one pass through the change set.
     Devices that still diverge after application (e.g., device auto-rewrites certain
@@ -276,6 +296,8 @@ suboptimal for platform-specific defaults. This is a documented limitation.
 
 When `--direct` is used, this phase is skipped entirely — the tool diffs `target-latest-branch`
 against `current-latest-branch` as an aggregate and applies everything in one pass.
+The cursor branch is **not advanced** during `--direct` runs. Switching from `--direct`
+to cursor mode may require stepping through all commits since the cursor was last advanced.
 
 **Warning**: When using `--only-devices` or `--skip-devices` with cursor mode, the cursor
 advances even for commits that don't affect the filtered devices. Changes to non-filtered
@@ -321,6 +343,13 @@ Blank-line-only differences (e.g., extra empty lines between sections) are ignor
 
 Both sides are then compared with strict textual equality.
 
+### When normalization applies
+- **Ad-hoc change detection** (step 12): normalize both the retrieved config and the
+  stored repo config, then compare.
+- **Post-apply verification** (step 14l): normalize as described above.
+- **aycicdiff input** (step 14d): pass **raw** configs to `generate_delta()` —
+  aycicdiff handles its own internal parsing. Do not pre-normalize.
+
 ---
 
 ## Connection Lifecycle
@@ -343,6 +372,27 @@ short-lived — opened, used, and closed within Phase 1.
 
 The two-connection design avoids stale connections — no long-lived sessions that
 could time out between phases.
+
+### `config_atomic()` network requirements (current implementation)
+`config_atomic()` currently works by starting a **local HTTP server** on an ephemeral
+port, having the device `copy http://<our-ip>:<port>/<file> flash:<file>`, verifying
+the MD5, then `copy flash:<file> running-config`. This means:
+- The **device must be able to reach the machine running aycfgapply** on the
+  ephemeral HTTP port. This may not work behind NAT or restrictive firewalls
+  where the management station can reach the device but not vice versa.
+- The local IP is determined via `local_ip_for_target()` (UDP-connect trick).
+  In multi-homed environments, verify the correct interface is used.
+
+**Note**: This is a requirement of the current `config_atomic()` implementation in
+ayclic. If the implementation changes (e.g., using a third-party HTTP server or a
+different transfer mechanism), this restriction may no longer apply. aycfgapply
+itself is agnostic to the transfer method — it only calls `config_atomic()`.
+
+Additional `config_atomic()` behavior:
+- Handles `--safety-reload` cancellation internally after successful application.
+  The caller does not cancel the reload separately.
+- After successful application, saves to startup config
+  (`copy running-config startup-config`), so changes persist across reboots.
 
 **Race condition note**: Between Connection 1 (read) and Connection 2 (write), another
 operator or automation could change the device config. The delta was computed against
@@ -449,7 +499,11 @@ If the directory does not exist, create it (including parents).
 - Reference updates for cursor advancement
 
 ### aycallhome
-- `load_devices_ordered(url) -> IndexMap<String, Device>` — fetch device registry
+- `try_load_devices_ordered(url) -> Result<IndexMap<String, Device>, Error>` — fetch device registry
+  (**new API needed** — the existing `load_devices_ordered()` silently returns an empty map on
+  failure, making it impossible to distinguish "URL failed" from "zero devices registered".
+  The new function must return `Err` on HTTP/parse failures so aycfgapply can detect when
+  all URLs have failed and exit with code 4.)
 - `Device { serial, hostname, last_ipv4, last_ipv6, ... }` — device info
 
 ### ayclic
@@ -473,9 +527,14 @@ If the directory does not exist, create it (including parents).
 ### Other
 - `clap` — CLI argument parsing (with `env` support for credentials)
 - `tokio` — async runtime
-- `tracing` / `tracing-subscriber` — logging
+- `tracing` / `tracing-subscriber` — logging (consistent with all ay* crates)
 - `indexmap` — ordered maps (for device registry)
 - `chrono` — timestamps for change logs
+
+### Upstream changes required
+- **aycallhome**: Add `try_load_devices_ordered(url) -> Result<IndexMap<String, Device>, Error>`
+  that returns `Err` on HTTP/parse failures (existing `load_devices_ordered()` silently
+  returns empty map on failure)
 
 ---
 
@@ -565,10 +624,12 @@ Once tests pass for a stage:
 ### 3. Implementation Stages
 Follow the stages in order. Each stage should have passing tests before moving to the next.
 
-**Stage 1**: CLI skeleton + flag validation
-- Clap argument parsing with all flags
+**Stage 1**: CLI skeleton + flag validation + lockfile
+- Clap argument parsing with all flags (including `--log-level`)
 - Flag combination validation (reject contradictory combos)
 - Credential resolution (CLI → env → prompt)
+- Lockfile acquire/release (basic — signal handling deferred to Stage 7)
+- tracing/tracing-subscriber initialization with `--log-level`
 
 **Stage 2**: Git operations (gix)
 - Open repos, validate branches, create cursor branch
@@ -585,6 +646,10 @@ Follow the stages in order. Each stage should have passing tests before moving t
 - Address selection (IPv6 preferred, IPv4 fallback)
 
 **Stage 4**: Config retrieval and ad-hoc detection (Phase 1)
+- Define `DeviceConnector` trait with `connect()`, `run_cmd()`, `config_atomic()`,
+  and `disconnect()` methods. Implement for `CiscoIosConn` (production) and
+  `MockDeviceConnector` (tests). All device interaction in the main logic goes
+  through this trait.
 - Connect to devices, retrieve configs (mock connections for tests)
 - Config normalization
 - Ad-hoc change detection (normalized comparison)
@@ -606,7 +671,10 @@ Follow the stages in order. Each stage should have passing tests before moving t
 - `--direct` mode (skip Phase 3)
 - `--only-devices` cursor advancement behavior
 
-**Stage 7**: Lockfile, signal handling, exit codes, summary reporting
+**Stage 7**: Signal handling, exit codes, summary reporting
+- SIGINT/SIGTERM handler for lockfile cleanup (lockfile basics already in Stage 1)
+- Exit code logic across all phases and cursor steps
+- Summary reporting
 
 **Stage 8**: End-to-end integration tests
 - Full workflow with mock repos and mock devices
