@@ -281,7 +281,12 @@ pub fn read_file_at_branch(
 /// `repo_target` / `target_branch` is the "desired" state.
 /// `repo_current` / `current_branch` is the "current" state.
 ///
-/// Returns filenames that differ (present on one side only, or different blob OID).
+/// Returns filenames that need to be applied — i.e. files that:
+/// * exist in target-configs but not in current-configs (new device), **or**
+/// * exist in both but have different blob OIDs (changed content).
+///
+/// Files present in current-configs but absent from target-configs are **ignored**:
+/// the spec mandates no deletion and no warning for such files.
 pub fn diff_cfg_files(
     repo_target: &ThreadSafeRepo,
     target_branch: &str,
@@ -297,30 +302,16 @@ pub fn diff_cfg_files(
 
     let mut changed = Vec::new();
 
-    // Files in target: check against current.
+    // Only consider files that exist in target. Per spec, files present in
+    // current-configs but absent from target-configs are ignored entirely.
     for (name, target_oid) in &target_map {
         match current_map.get(name) {
-            Some(current_oid) if current_oid == target_oid => {} // identical
+            Some(current_oid) if current_oid == target_oid => {} // identical — skip
             _ => changed.push(name.clone()),
         }
     }
 
-    // Files in current but absent from target (we don't flag these per spec — spec says ignore).
-    // However the spec says "present on one side only" should be included, so we include them.
-    // Actually the spec says "Files present in current-configs but absent from target-configs
-    // are **ignored**." That is for the application step; the diff function itself should
-    // report them so callers can decide. But re-reading the spec for `diff_cfg_files`:
-    // "Return list of filenames that differ (present on one side only, or different OID)".
-    // We include only those present in target (or present on either side).
-    // To keep this generic, include files present in current but not in target as well.
-    for name in current_map.keys() {
-        if !target_map.contains_key(name) {
-            changed.push(name.clone());
-        }
-    }
-
     changed.sort();
-    changed.dedup();
     Ok(changed)
 }
 
@@ -723,6 +714,28 @@ mod tests {
 
         let oids = validate_linear_history(&repo, "cursor", "main").unwrap();
         assert_eq!(oids.len(), 3);
+
+        // Verify chronological (oldest-first) ordering by checking commit messages.
+        // oids[0] should be "step 1", oids[1] "step 2", oids[2] "step 3".
+        let messages: Vec<String> = oids
+            .iter()
+            .map(|oid| get_commit_message(&repo, *oid).unwrap())
+            .collect();
+        assert!(
+            messages[0].contains("step 1"),
+            "first OID should be oldest commit (step 1), got: {:?}",
+            messages[0]
+        );
+        assert!(
+            messages[1].contains("step 2"),
+            "second OID should be (step 2), got: {:?}",
+            messages[1]
+        );
+        assert!(
+            messages[2].contains("step 3"),
+            "third OID should be newest commit (step 3), got: {:?}",
+            messages[2]
+        );
     }
 
     #[test]
@@ -888,13 +901,17 @@ mod tests {
 
     #[test]
     fn test_diff_cfg_files_only_in_current() {
+        // Files present in current but absent from target must be ignored per spec.
         let (_dir1, path1) = init_repo_with_files(&[("FCW.cfg", "x")]);
         let (_dir2, path2) =
             init_repo_with_files(&[("FCW.cfg", "x"), ("OLD.cfg", "old device")]);
         let repo1 = open(&path1);
         let repo2 = open(&path2);
         let diff = diff_cfg_files(&repo1, "main", &repo2, "main").unwrap();
-        assert_eq!(diff, vec!["OLD.cfg"]);
+        assert!(
+            diff.is_empty(),
+            "current-only files must be ignored, got: {diff:?}"
+        );
     }
 
     #[test]
@@ -989,6 +1006,32 @@ mod tests {
 
         let msg = get_commit_message(&repo, new_oid).unwrap();
         assert!(msg.contains("my commit message"));
+    }
+
+    /// Calling `commit_files` with an empty file list creates an empty commit
+    /// (the tree is identical to the parent but a new commit object is produced).
+    #[test]
+    fn test_commit_files_empty_file_list() {
+        let (_dir, path) = init_repo_with_files(&[("f.cfg", "v1")]);
+        let repo = open(&path);
+
+        let initial_oid = get_branch_commit_oid(&repo, "main").unwrap();
+
+        // An empty slice is valid — it produces a new commit with the same tree.
+        let new_oid = commit_files(
+            &repo,
+            "main",
+            &[],
+            "empty commit",
+            "aycfgapply",
+            "aycfgapply@localhost",
+        )
+        .unwrap();
+
+        // A new commit OID must be produced even though no files changed.
+        assert_ne!(new_oid, initial_oid, "empty commit should still advance the branch");
+        let msg = get_commit_message(&repo, new_oid).unwrap();
+        assert!(msg.contains("empty commit"));
     }
 
     // -----------------------------------------------------------------------
