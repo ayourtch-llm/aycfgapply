@@ -1,6 +1,9 @@
+mod apply;
+mod changelog;
 mod cli;
 mod connector;
 mod credentials;
+mod delta;
 mod devices;
 mod git_ops;
 mod lockfile;
