@@ -8,6 +8,7 @@ mod devices;
 mod git_ops;
 mod lockfile;
 mod normalize;
+mod orchestrator;
 mod retrieval;
 
 use clap::Parser;
