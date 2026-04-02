@@ -22,7 +22,7 @@ use crate::git_ops::{
     get_branch_commit_oid, get_commit_message, list_cfg_files_at_branch, read_file_at_branch,
     validate_linear_history, ThreadSafeRepo,
 };
-use crate::normalize::parse_hostname;
+use crate::normalize::{parse_hostname, validate_target_config};
 use crate::retrieval::{detect_adhoc_changes, retrieve_device_configs, DeviceState};
 
 // ---------------------------------------------------------------------------
@@ -195,6 +195,10 @@ struct PassContext<'a> {
     config: &'a OrchestratorConfig,
     connector: &'a dyn DeviceConnector,
     target_branch: &'a str, // cursor branch (or latest in --direct)
+    /// For cursor mode: 1-based index of this pass (0 = direct mode or initial pass).
+    cursor_step_index: usize,
+    /// For cursor mode: total number of cursor steps (0 = direct mode).
+    cursor_total_steps: usize,
 }
 
 /// Result of one pass.
@@ -203,6 +207,8 @@ struct PassResult {
     skipped: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     warnings: Vec<String>,
+    /// True when the target device universe was empty after filtering (nothing to do).
+    empty_universe: bool,
 }
 
 /// Run steps 9-16 for one cursor position.
@@ -212,6 +218,7 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
         skipped: Vec::new(),
         failed: Vec::new(),
         warnings: Vec::new(),
+        empty_universe: false,
     };
 
     // ── Step 9: discover target device universe ──────────────────────────────
@@ -226,6 +233,21 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
     )?;
 
     let (change_set, all_targets) = derive_change_set(&target_cfg_files, &diff_files);
+
+    // ── Step 9 (continued): check for empty device universe ─────────────────
+    // Filter the full target universe to reachable devices; if none remain, signal
+    // "nothing to do" so the orchestrator can exit with code 0.
+    let (universe_devices, _skipped_universe) = filter_devices(
+        &all_targets,
+        ctx.device_map,
+        &ctx.config.only_devices,
+        &ctx.config.skip_devices,
+        ctx.config.prefer_ipv4,
+    );
+    if universe_devices.is_empty() {
+        result.empty_universe = true;
+        return Ok(result);
+    }
 
     let (retrieval_serials, application_serials) = build_retrieval_and_application_sets(
         &change_set,
@@ -380,10 +402,12 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
 
     // Process in batches
     let batch_size = ctx.config.batch_size.max(1);
-    let mut committed_serials: Vec<String> = Vec::new();
-    let mut batch_changed_files: Vec<(PathBuf, String)> = Vec::new();
 
     for chunk in application_devices.chunks(batch_size) {
+        // B1 & B2: declare per-batch accumulators inside the loop so each batch
+        // commit only includes that batch's serials and files.
+        let mut committed_serials: Vec<String> = Vec::new();
+        let mut batch_changed_files: Vec<(PathBuf, String)> = Vec::new();
         let mut changes: Vec<DeviceChange> = Vec::new();
 
         for (serial, _device, ip) in chunk {
@@ -412,6 +436,15 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
                 .get(serial)
                 .and_then(|s| s.hostname.clone())
                 .or_else(|| parse_hostname(&current_config));
+
+            // A3: Validate target config before proceeding (spec step 14d)
+            if !validate_target_config(&target_config) {
+                warn!(
+                    "Target config for {serial} failed validation — skipping",
+                );
+                result.skipped.push((serial.clone(), "target config failed validation".to_string()));
+                continue;
+            }
 
             // show_version from Phase 1
             let show_version = device_states
@@ -464,8 +497,11 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
             ChangeSafety::None => "none".to_string(),
             ChangeSafety::DelayedReload { minutes } => format!("delayed-reload {minutes}m"),
         };
+        // A6: Include step index in cursor mode changelog field
         let mode_str = if ctx.config.direct {
             "direct".to_string()
+        } else if ctx.cursor_total_steps > 0 && ctx.cursor_step_index > 0 {
+            format!("cursor (step {} of {})", ctx.cursor_step_index, ctx.cursor_total_steps)
         } else {
             "cursor".to_string()
         };
@@ -549,7 +585,6 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
                 &author_name,
                 &author_email,
             )?;
-            batch_changed_files.clear();
         }
     }
 
@@ -598,6 +633,9 @@ pub async fn run_orchestrator(
             history_oids.len()
         );
 
+        // Total cursor steps = number of commits to advance through (A6).
+        let total_steps = history_oids.len();
+
         // ── Phase 1+2 at initial cursor position ──────────────────────────────
         {
             let ctx = PassContext {
@@ -607,8 +645,14 @@ pub async fn run_orchestrator(
                 config: &config,
                 connector,
                 target_branch: &cursor_branch,
+                cursor_step_index: 0, // initial pass, not a numbered step yet
+                cursor_total_steps: total_steps,
             };
             let pass = run_one_pass(&ctx).await?;
+            // B3: If the initial pass found no reachable devices, exit cleanly (spec step 9).
+            if pass.empty_universe {
+                return Ok(summary);
+            }
             summary.devices_changed.extend(pass.changed);
             summary.devices_skipped.extend(pass.skipped);
             summary.devices_failed.extend(pass.failed);
@@ -618,7 +662,7 @@ pub async fn run_orchestrator(
         // ── Phase 3: cursor advancement loop ─────────────────────────────────
         // Re-read history_oids because the cursor may have been created fresh;
         // in that case history_oids is empty (cursor == latest) and we loop 0 times.
-        for next_oid in &history_oids {
+        for (step_idx, next_oid) in history_oids.iter().enumerate() {
             // Advance cursor to next commit
             advance_cursor(target_repo, &cursor_branch, *next_oid)?;
             summary.cursor_steps_completed += 1;
@@ -631,8 +675,11 @@ pub async fn run_orchestrator(
                 config: &config,
                 connector,
                 target_branch: &cursor_branch,
+                cursor_step_index: step_idx + 1, // 1-based (A6)
+                cursor_total_steps: total_steps,
             };
             let pass = run_one_pass(&ctx).await?;
+            // In cursor mode, empty_universe per step is OK — cursor still advances.
             summary.devices_changed.extend(pass.changed);
             summary.devices_skipped.extend(pass.skipped);
             summary.devices_failed.extend(pass.failed);
@@ -647,8 +694,14 @@ pub async fn run_orchestrator(
             config: &config,
             connector,
             target_branch: &config.target_latest_branch,
+            cursor_step_index: 0,
+            cursor_total_steps: 0,
         };
         let pass = run_one_pass(&ctx).await?;
+        // B3: In direct mode, empty universe = nothing to do, return empty summary.
+        if pass.empty_universe {
+            return Ok(summary);
+        }
         summary.devices_changed.extend(pass.changed);
         summary.devices_skipped.extend(pass.skipped);
         summary.devices_failed.extend(pass.failed);
@@ -1173,5 +1226,182 @@ mod tests {
 
         let e = OrchestratorError::EmptyUniverse;
         assert!(e.to_string().contains("no reachable"));
+    }
+
+    // ── M1: Cursor advancing past filtered-out commits ────────────────────────
+    //
+    // Device A changes at step 1 (commit v2), device B changes at step 2 (commit v3).
+    // We filter to only device B (--only-devices).
+    // The cursor must advance through both steps; device A is skipped; device B is applied.
+
+    #[tokio::test]
+    async fn test_cursor_advances_past_filtered_commits() {
+        let target_dir = tempfile::tempdir().unwrap();
+        let current_dir = tempfile::tempdir().unwrap();
+
+        // v1: both FCW_A and FCW_B at initial state — cursor starts here
+        init_repo(target_dir.path(), "main");
+        add_and_commit(
+            target_dir.path(),
+            &[
+                ("FCWA.cfg", &ios_cfg("FCWA-v1")),
+                ("FCWB.cfg", &ios_cfg("FCWB-v1")),
+            ],
+            "v1",
+        );
+        run_git(target_dir.path(), &["branch", "main-cursor"]);
+
+        // v2: only FCW_A changes (cursor step 1)
+        add_and_commit(target_dir.path(), &[("FCWA.cfg", &ios_cfg("FCWA-v2"))], "v2");
+        // v3: only FCW_B changes (cursor step 2)
+        add_and_commit(target_dir.path(), &[("FCWB.cfg", &ios_cfg("FCWB-v2"))], "v3");
+
+        // current-configs: both devices at v1 state
+        init_repo(current_dir.path(), "current");
+        add_and_commit(
+            current_dir.path(),
+            &[
+                ("FCWA.cfg", &ios_cfg("FCWA-v1")),
+                ("FCWB.cfg", &ios_cfg("FCWB-v1")),
+            ],
+            "current",
+        );
+
+        let target_repo = open_repo(target_dir.path());
+        let current_repo = open_repo(current_dir.path());
+
+        // Only FCW_B is in the device map (simulates --only-devices FCWB)
+        let mut responses = HashMap::new();
+        responses.insert(
+            "10.0.0.2".to_string(),
+            MockDeviceResponses::new(&ios_cfg("FCWB-v1"), "IOS 15.2"),
+        );
+        let connector = MockDeviceConnector::new(responses);
+
+        // FCW_A has no entry in device map — it will be filtered out by filter_devices.
+        let dmap = device_map(&[("FCWB", "10.0.0.2")]);
+        let mut cfg = base_config("FCWB");
+        cfg.target_configs_path = target_dir.path().to_path_buf();
+        cfg.current_configs_path = current_dir.path().to_path_buf();
+        cfg.direct = false;
+        cfg.trust_current_configs = false;
+        cfg.target_cursor_branch = Some("main-cursor".to_string());
+
+        let summary = run_orchestrator(cfg, &connector, dmap, &target_repo, &current_repo)
+            .await
+            .expect("cursor mode with filtered device should succeed");
+
+        // Cursor should have advanced 2 steps (v1→v2, v2→v3)
+        assert_eq!(
+            summary.cursor_steps_completed, 2,
+            "cursor should advance through both steps even when one has no relevant changes"
+        );
+        // FCW_B should be changed (at step 2); FCW_A was never in our universe
+        assert!(
+            summary.devices_changed.contains(&"FCWB".to_string()),
+            "FCWB should have been applied"
+        );
+        assert!(
+            !summary.devices_changed.contains(&"FCWA".to_string()),
+            "FCWA should not appear (not in device map)"
+        );
+    }
+
+    // ── M3: Multi-batch processing — each batch commit contains only its serial ──
+    //
+    // batch_size=1, 2 devices. Verify each batch commit message contains only
+    // that batch's serial, not serials from other batches.
+
+    #[tokio::test]
+    async fn test_multi_batch_commit_contains_only_batch_serials() {
+        let target_dir = tempfile::tempdir().unwrap();
+        let current_dir = tempfile::tempdir().unwrap();
+
+        init_repo(target_dir.path(), "main");
+        add_and_commit(
+            target_dir.path(),
+            &[
+                ("FCW1.cfg", &ios_cfg("FCW1-new")),
+                ("FCW2.cfg", &ios_cfg("FCW2-new")),
+            ],
+            "target",
+        );
+
+        init_repo(current_dir.path(), "current");
+        add_and_commit(
+            current_dir.path(),
+            &[
+                ("FCW1.cfg", &ios_cfg("FCW1-old")),
+                ("FCW2.cfg", &ios_cfg("FCW2-old")),
+            ],
+            "current",
+        );
+
+        let target_repo = open_repo(target_dir.path());
+        let current_repo = open_repo(current_dir.path());
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            "10.0.0.1".to_string(),
+            MockDeviceResponses::new(&ios_cfg("FCW1-old"), "IOS 15.2"),
+        );
+        responses.insert(
+            "10.0.0.2".to_string(),
+            MockDeviceResponses::new(&ios_cfg("FCW2-old"), "IOS 15.2"),
+        );
+        let connector = MockDeviceConnector::new(responses);
+
+        let dmap = device_map(&[("FCW1", "10.0.0.1"), ("FCW2", "10.0.0.2")]);
+        let mut cfg = base_config("FCW1");
+        cfg.target_configs_path = target_dir.path().to_path_buf();
+        cfg.current_configs_path = current_dir.path().to_path_buf();
+        cfg.direct = true;
+        cfg.batch_size = 1; // one device per batch
+
+        let summary = run_orchestrator(cfg, &connector, dmap, &target_repo, &current_repo)
+            .await
+            .expect("multi-batch should succeed");
+
+        assert_eq!(summary.devices_changed.len(), 2, "both devices should be changed");
+
+        // Inspect the git log of current-configs: there should be 2 apply commits,
+        // each mentioning only its own serial.
+        let log_output = std::process::Command::new("git")
+            .args(["log", "--oneline"])
+            .current_dir(current_dir.path())
+            .output()
+            .expect("git log");
+        let log = String::from_utf8_lossy(&log_output.stdout);
+
+        // Count apply commits
+        let apply_commits: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("Apply config changes"))
+            .collect();
+        assert_eq!(apply_commits.len(), 2, "expected 2 separate apply commits (one per batch)");
+
+        // Each apply commit should say "1 devices" (batch_size=1)
+        for line in &apply_commits {
+            assert!(
+                line.contains("1 devices"),
+                "each batch commit should mention exactly 1 device, got: {line}"
+            );
+        }
+
+        // Check that no single commit message contains both FCW1 and FCW2
+        let full_log = std::process::Command::new("git")
+            .args(["log", "--format=%B---COMMIT_SEP---"])
+            .current_dir(current_dir.path())
+            .output()
+            .expect("git log --format");
+        let full_log_str = String::from_utf8_lossy(&full_log.stdout);
+        for commit_body in full_log_str.split("---COMMIT_SEP---") {
+            let has_fcw1 = commit_body.contains("FCW1");
+            let has_fcw2 = commit_body.contains("FCW2");
+            assert!(
+                !(has_fcw1 && has_fcw2),
+                "a single commit should not contain both FCW1 and FCW2:\n{commit_body}"
+            );
+        }
     }
 }
