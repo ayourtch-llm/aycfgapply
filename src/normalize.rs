@@ -10,19 +10,18 @@
 /// or `service ` (with trailing space) is removed. If neither marker is found,
 /// the entire content is returned unchanged.
 fn strip_header(raw: &str) -> &str {
-    for (i, line) in raw.lines().enumerate() {
-        if line.starts_with("version ") || line.starts_with("service ") {
-            // Return the substring starting at this line.
-            // We need to find the byte offset of line i.
-            let offset = raw
-                .lines()
-                .take(i)
-                .map(|l| l.len() + 1) // +1 for the '\n'
-                .sum::<usize>();
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("version ") || trimmed.starts_with("service ") {
+            // Use pointer arithmetic to find the exact byte offset of this line
+            // within the original string. This is safe because str::lines()
+            // returns subslices of the original string, so the pointers are
+            // always within the same allocation.
+            let offset = line.as_ptr() as usize - raw.as_ptr() as usize;
             return &raw[offset..];
         }
     }
-    raw
+    raw // no marker found, use entire content
 }
 
 /// Normalize a running config retrieved from a device.
@@ -352,5 +351,29 @@ end\n";
     fn test_parse_hostname_first_match_returned() {
         let config = "hostname first\nhostname second\n";
         assert_eq!(parse_hostname(config), Some("first".to_string()));
+    }
+
+    // ── CRLF line endings ────────────────────────────────────────────────────
+
+    #[test]
+    fn test_normalize_config_crlf() {
+        // Header and body all use \r\n line endings.
+        let raw = "Building configuration...\r\n!\r\nversion 15.2\r\nhostname R1\r\nend\r\n";
+        let result = normalize_config(raw);
+        assert!(!result.contains("Building configuration"), "header not stripped");
+        assert!(!result.contains("end"), "trailing end not removed");
+        assert!(result.contains("version 15.2"), "version line missing");
+        assert!(result.contains("hostname R1"), "hostname line missing");
+    }
+
+    #[test]
+    fn test_normalize_config_mixed_endings() {
+        // Header lines use \r\n, body lines use \n.
+        let raw = "Building configuration...\r\n!\r\nversion 15.2\nhostname R1\nend\n";
+        let result = normalize_config(raw);
+        assert!(!result.contains("Building configuration"), "header not stripped");
+        assert!(!result.contains("end"), "trailing end not removed");
+        assert!(result.contains("version 15.2"), "version line missing");
+        assert!(result.contains("hostname R1"), "hostname line missing");
     }
 }
