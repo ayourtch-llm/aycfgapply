@@ -1,5 +1,6 @@
 mod cli;
 mod credentials;
+mod git_ops;
 mod lockfile;
 
 use clap::Parser;
