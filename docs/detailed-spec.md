@@ -382,8 +382,8 @@ Both sides are then compared with textual equality after normalization.
 ### When normalization applies
 - **Ad-hoc change detection** (step 12): normalize both the retrieved config and the
   stored repo config, then compare.
-- **Post-apply verification** (step 14l): normalize as described above.
-- **aycicdiff input** (step 14d): pass **raw** configs to `generate_delta()` —
+- **Post-apply verification** (step 14m): normalize as described above.
+- **aycicdiff input** (step 14e): pass **raw** configs to `generate_delta()` —
   aycicdiff handles its own internal parsing. Do not pre-normalize.
 
 ---
@@ -433,7 +433,7 @@ Additional `config_atomic()` behavior:
 **Race condition note**: Between Connection 1 (read) and Connection 2 (write), another
 operator or automation could change the device config. The delta was computed against
 a potentially stale config. This is a known limitation; the window is small and the
-post-apply verification (step 14l) will flag any unexpected divergence.
+post-apply verification (step 14m) will flag any unexpected divergence.
 
 ### When `--trust-current-configs` is set
 Connection 1 is skipped entirely. Only Connection 2 is used (for application and
