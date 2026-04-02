@@ -322,6 +322,10 @@ pub async fn process_application_batch(
     for (idx, r) in apply_results {
         ordered[idx] = Some(r);
     }
+    debug_assert!(
+        ordered.iter().all(|o| o.is_some()),
+        "BUG: not all devices produced a result"
+    );
     ordered.into_iter().flatten().collect()
 }
 
@@ -910,10 +914,11 @@ mod tests {
         .await;
 
         assert_eq!(results.len(), 4);
-        let serials: std::collections::HashSet<_> = results.iter().map(|r| r.serial().to_string()).collect();
-        for sn in &["FCW1", "FCW2", "FCW3", "FCW4"] {
-            assert!(serials.contains(*sn), "missing result for {sn}");
-        }
+        // Verify results are in original input order (join_all guarantees this)
+        assert_eq!(results[0].serial(), "FCW1");
+        assert_eq!(results[1].serial(), "FCW2");
+        assert_eq!(results[2].serial(), "FCW3");
+        assert_eq!(results[3].serial(), "FCW4");
     }
 
     #[tokio::test]

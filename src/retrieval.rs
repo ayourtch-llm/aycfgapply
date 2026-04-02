@@ -68,7 +68,7 @@ pub async fn retrieve_device_configs(
             .map(|(serial, ip)| retrieve_single_device(connector, serial, ip, username, password, conn_type.clone(), connect_timeout, cmd_timeout))
             .collect();
 
-        // Poll all futures in this chunk concurrently (same executor thread — no Send required).
+        // Poll all futures in this chunk concurrently via join_all (single task, not spawned).
         let chunk_results = join_all(futures).await;
 
         for outcome in chunk_results {

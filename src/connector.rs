@@ -27,7 +27,7 @@ pub type Result<T> = std::result::Result<T, ConnectorError>;
 
 /// Factory trait: creates a [`DeviceSession`] for a single device.
 #[async_trait]
-pub trait DeviceConnector: Send {
+pub trait DeviceConnector: Send + Sync {
     async fn connect(
         &self,
         target: &str,
