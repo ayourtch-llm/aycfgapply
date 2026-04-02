@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod changelog;
+pub mod cisco_connector;
 pub mod cli;
 pub mod connector;
 pub mod credentials;
@@ -12,5 +13,6 @@ pub mod git_ops;
 pub mod lockfile;
 pub mod normalize;
 pub mod orchestrator;
+pub mod registry;
 pub mod retrieval;
 pub mod summary;
