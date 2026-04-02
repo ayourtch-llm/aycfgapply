@@ -137,9 +137,10 @@ to recover.
    - `target-latest-branch` must exist in target-configs → error if not
    - `current-latest-branch` must exist in current-configs → error if not
 
-6. **Ensure target-cursor-branch** (even when `--direct`; useful for subsequent non-direct runs):
+6. **Ensure target-cursor-branch** (non-direct mode only):
    - If `target-cursor-branch` exists in target-configs, use it
    - If not, create it pointing to the same commit as `target-latest-branch`
+   - In `--direct` mode, skip this step (no cursor branch created or used)
 
 7. **Validate linear history** (non-direct mode only):
    - Walk all commits from `target-latest-branch` backwards to `target-cursor-branch`
@@ -161,13 +162,14 @@ to recover.
      individual fields are not merged across sources.
    - Result: serial → Device map (direct lookup by filename)
 
-9. **Discover target configs**:
+9. **Discover target device universe**:
    - List all `.cfg` files in target-configs at `target-cursor-branch` (or `target-latest-branch` if `--direct`)
    - For each `<serial>.cfg` file, look up serial in the device registry
    - Apply `--only-devices` / `--skip-devices` filters
    - Filter to only devices that have reachability info (non-None `last_ipv4` or `last_ipv6`)
    - Report skipped devices (serial not in registry, no IP, filtered out)
    - If zero devices remain after filtering: exit with code 0 (nothing to do)
+   - Result: **target device universe** — all reachable, non-filtered target devices
 
 10. **Determine change set**:
     - If `--direct`: diff `target-latest-branch` (target) vs `current-latest-branch` (current)
@@ -180,10 +182,10 @@ to recover.
       - **Application set** (Phase 2): only devices in the change set. These devices
         receive delta application.
 
-**Note on first run**: When the cursor branch is newly created (pointing at `target-latest-branch`),
+**Note on first run**: When the cursor branch is newly created *in this run* (step 6),
 cursor == latest, so the diff covers the full gap between target-latest and current-latest.
-This is effectively the same as `--direct`. Subsequent commits pushed to `target-latest-branch`
-will be stepped through one at a time.
+This is effectively the same as `--direct` for this first run. Subsequent commits pushed
+to `target-latest-branch` will be stepped through one at a time in future runs.
 
 ### Phase 1: Read — Retrieve Current Device State
 
@@ -228,8 +230,8 @@ suboptimal for platform-specific defaults. This is a documented limitation.
          or `target-latest-branch` if `--direct`)
       b. Read current config from current-configs repo (at `current-latest-branch`,
          which now reflects any ad-hoc updates from Phase 1)
-      c. Derive hostname: parse `hostname <name>` line from current config;
-         fall back to `Device.hostname` from registry if parsing fails
+      c. Derive hostname: parse `hostname <name>` line from the pre-apply current config
+         (from the repo); fall back to `Device.hostname` from registry if parsing fails
       d. Call `aycicdiff::generate_delta()` or `generate_delta_with_rules()`:
          - `running_config` = current config (**raw** — aycicdiff handles its own parsing)
          - `target_config` = target config (**raw**)
@@ -294,10 +296,14 @@ suboptimal for platform-specific defaults. This is a documented limitation.
 
 18. **Repeat** until `target-cursor-branch` equals `target-latest-branch`.
 
+**Performance note**: Each cursor step re-runs Phase 1 (device connections for config
+retrieval). For a large cursor gap (many commits to step through), this means SSH-ing
+to devices once per commit. Use `--trust-current-configs` for faster catchup when you
+trust the current-configs repo is reasonably up-to-date.
+
 When `--direct` is used, this phase is skipped entirely — the tool diffs `target-latest-branch`
 against `current-latest-branch` as an aggregate and applies everything in one pass.
-The cursor branch is **not advanced** during `--direct` runs. Switching from `--direct`
-to cursor mode may require stepping through all commits since the cursor was last advanced.
+In `--direct` mode, no cursor branch is created or advanced.
 
 **Warning**: When using `--only-devices` or `--skip-devices` with cursor mode, the cursor
 advances even for commits that don't affect the filtered devices. Changes to non-filtered
@@ -341,7 +347,8 @@ Blank-line-only differences (e.g., extra empty lines between sections) are ignor
 - **Device output (post-apply)**: strip header, strip trailing `end`, strip trailing whitespace per line
 - **Target config (from repo)**: strip trailing `end` if present, strip trailing whitespace per line
 
-Both sides are then compared with strict textual equality.
+Blank-line-only differences are ignored (consistent with ad-hoc detection).
+Both sides are then compared with textual equality after normalization.
 
 ### When normalization applies
 - **Ad-hoc change detection** (step 12): normalize both the retrieved config and the
@@ -459,7 +466,7 @@ The file contains the delta commands with IOS-comment metadata prepended:
 ! Current configs repo: /path/to/current-configs
 ! Current branch: live
 ! Current commit: e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6 ("Record ad-hoc on-device changes: FCW2145L0AB")
-! Mode: direct
+! Mode: direct | cursor (step N of M)
 ! Delta options: rebuild_changed_interfaces=false, bounce_changed_interfaces=false
 ! Safety: none
 !
@@ -520,9 +527,6 @@ If the directory does not exist, create it (including parents).
 - `generate_delta_with_rules(running, target, show_version, rules, options) -> String` — with custom rules
 - `RulesConfig::builtin()` / `RulesConfig::load_from_file(path)` — load rules
 - `DeltaOptions { rebuild_changed_interfaces, bounce_changed_interfaces }` — mode control
-
-### ayurl
-- `get(url) -> Result<Response>` — fetch data from URLs (used by aycallhome internally)
 
 ### Other
 - `clap` — CLI argument parsing (with `env` support for credentials)
@@ -646,10 +650,35 @@ Follow the stages in order. Each stage should have passing tests before moving t
 - Address selection (IPv6 preferred, IPv4 fallback)
 
 **Stage 4**: Config retrieval and ad-hoc detection (Phase 1)
-- Define `DeviceConnector` trait with `connect()`, `run_cmd()`, `config_atomic()`,
-  and `disconnect()` methods. Implement for `CiscoIosConn` (production) and
-  `MockDeviceConnector` (tests). All device interaction in the main logic goes
-  through this trait.
+- Define `DeviceConnector` trait for testability. All device interaction in the
+  main logic goes through this trait. Implement for `CiscoIosConn` (production)
+  and `MockDeviceConnector` (tests). Sketch:
+  ```rust
+  #[async_trait]
+  pub trait DeviceConnector: Send {
+      /// Connect to a device. Returns a DeviceSession for running commands.
+      async fn connect(
+          &self,
+          target: &str,
+          conntype: ConnectionType,
+          username: &str,
+          password: &str,
+          connect_timeout: Duration,
+          cmd_timeout: Duration,
+      ) -> Result<Box<dyn DeviceSession>>;
+  }
+
+  #[async_trait]
+  pub trait DeviceSession: Send {
+      /// Run a command and return output.
+      async fn run_cmd(&mut self, cmd: &str) -> Result<String>;
+      /// Apply config atomically. Does NOT consume the session —
+      /// run_cmd() can be called afterward (e.g., to retrieve post-apply config).
+      async fn config_atomic(&mut self, config: &str, safety: ChangeSafety) -> Result<String>;
+      /// Close the connection.
+      async fn disconnect(&mut self) -> Result<()>;
+  }
+  ```
 - Connect to devices, retrieve configs (mock connections for tests)
 - Config normalization
 - Ad-hoc change detection (normalized comparison)
