@@ -79,10 +79,13 @@ pub fn acquire_lock(current_configs_dir: &str, force: bool) -> Result<LockGuard,
     let now = Utc::now();
     let content = format_lockfile(pid, &now);
 
+    let repo_dir = Path::new(current_configs_dir);
+
     if force {
         // --force: overwrite unconditionally.
         std::fs::write(&path, &content)
             .map_err(|e| format!("Failed to create lockfile {}: {e}", path.display()))?;
+        ensure_lockfile_in_gitignore(repo_dir);
         return Ok(LockGuard::new(path));
     }
 
@@ -91,6 +94,7 @@ pub fn acquire_lock(current_configs_dir: &str, force: bool) -> Result<LockGuard,
         Ok(mut file) => {
             file.write_all(content.as_bytes())
                 .map_err(|e| format!("Failed to write lockfile {}: {e}", path.display()))?;
+            ensure_lockfile_in_gitignore(repo_dir);
             Ok(LockGuard::new(path))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -111,6 +115,46 @@ pub fn acquire_lock(current_configs_dir: &str, force: bool) -> Result<LockGuard,
             })
         }
         Err(e) => Err(format!("Failed to create lockfile {}: {e}", path.display())),
+    }
+}
+
+/// Ensure `.aycfgapply.lock` is listed in `<repo_dir>/.gitignore`.
+///
+/// - If `.gitignore` does not exist, it is created with a single entry.
+/// - If `.gitignore` exists and already contains the entry (as an exact line), nothing is done.
+/// - If `.gitignore` exists but lacks the entry, the entry is appended (preceded by a newline if
+///   the file does not already end with one).
+///
+/// This is best-effort: any I/O failure is logged as a warning and silently ignored.
+pub fn ensure_lockfile_in_gitignore(repo_dir: &Path) {
+    let gitignore_path = repo_dir.join(".gitignore");
+    let entry = LOCK_FILENAME;
+
+    match std::fs::read_to_string(&gitignore_path) {
+        Ok(contents) => {
+            // Check whether any line exactly matches the entry.
+            if contents.lines().any(|l| l == entry) {
+                return; // already present – nothing to do
+            }
+            // Append, ensuring we start on a new line.
+            let suffix = if contents.ends_with('\n') || contents.is_empty() {
+                format!("{entry}\n")
+            } else {
+                format!("\n{entry}\n")
+            };
+            if let Err(e) = std::fs::write(&gitignore_path, format!("{contents}{suffix}")) {
+                eprintln!("Warning: could not update .gitignore: {e}");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Create a fresh .gitignore with just our entry.
+            if let Err(e) = std::fs::write(&gitignore_path, format!("{entry}\n")) {
+                eprintln!("Warning: could not create .gitignore: {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!("Warning: could not read .gitignore: {e}");
+        }
     }
 }
 
@@ -246,5 +290,84 @@ mod tests {
         }
         // Should be able to acquire again after drop
         let _guard2 = acquire_lock(dir_str, false).unwrap();
+    }
+
+    // --- RED: ensure_lockfile_in_gitignore ---
+
+    #[test]
+    fn test_gitignore_created_when_absent() {
+        let dir = tmp();
+        ensure_lockfile_in_gitignore(dir.path());
+        let gitignore = dir.path().join(".gitignore");
+        assert!(gitignore.exists(), ".gitignore should have been created");
+        let contents = std::fs::read_to_string(&gitignore).unwrap();
+        assert!(
+            contents.lines().any(|l| l == LOCK_FILENAME),
+            ".gitignore should contain {LOCK_FILENAME}"
+        );
+    }
+
+    #[test]
+    fn test_gitignore_appended_when_entry_absent() {
+        let dir = tmp();
+        let gitignore = dir.path().join(".gitignore");
+        std::fs::write(&gitignore, "*.log\n*.tmp\n").unwrap();
+
+        ensure_lockfile_in_gitignore(dir.path());
+
+        let contents = std::fs::read_to_string(&gitignore).unwrap();
+        assert!(
+            contents.lines().any(|l| l == LOCK_FILENAME),
+            "entry should have been appended"
+        );
+        // Original lines should still be present.
+        assert!(contents.contains("*.log"));
+        assert!(contents.contains("*.tmp"));
+    }
+
+    #[test]
+    fn test_gitignore_no_duplicate_when_entry_present() {
+        let dir = tmp();
+        let gitignore = dir.path().join(".gitignore");
+        std::fs::write(&gitignore, format!("*.log\n{LOCK_FILENAME}\n")).unwrap();
+
+        ensure_lockfile_in_gitignore(dir.path());
+
+        let contents = std::fs::read_to_string(&gitignore).unwrap();
+        let count = contents.lines().filter(|l| *l == LOCK_FILENAME).count();
+        assert_eq!(count, 1, "entry should appear exactly once");
+    }
+
+    #[test]
+    fn test_gitignore_appended_without_trailing_newline() {
+        let dir = tmp();
+        let gitignore = dir.path().join(".gitignore");
+        // File exists but has no trailing newline.
+        std::fs::write(&gitignore, "*.log").unwrap();
+
+        ensure_lockfile_in_gitignore(dir.path());
+
+        let contents = std::fs::read_to_string(&gitignore).unwrap();
+        assert!(
+            contents.lines().any(|l| l == LOCK_FILENAME),
+            "entry should be appended even when file lacks trailing newline"
+        );
+        // Ensure the previous content is intact.
+        assert!(contents.contains("*.log"));
+    }
+
+    #[test]
+    fn test_acquire_lock_creates_gitignore_entry() {
+        let dir = tmp();
+        let dir_str = dir.path().to_str().unwrap();
+        let _guard = acquire_lock(dir_str, false).unwrap();
+
+        let gitignore = dir.path().join(".gitignore");
+        assert!(gitignore.exists(), "acquire_lock should create .gitignore");
+        let contents = std::fs::read_to_string(&gitignore).unwrap();
+        assert!(
+            contents.lines().any(|l| l == LOCK_FILENAME),
+            ".gitignore should contain {LOCK_FILENAME} after acquire_lock"
+        );
     }
 }
