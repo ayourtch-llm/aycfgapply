@@ -126,7 +126,7 @@ pub fn acquire_lock(current_configs_dir: &str, force: bool) -> Result<LockGuard,
 ///   the file does not already end with one).
 ///
 /// This is best-effort: any I/O failure is logged as a warning and silently ignored.
-pub fn ensure_lockfile_in_gitignore(repo_dir: &Path) {
+fn ensure_lockfile_in_gitignore(repo_dir: &Path) {
     let gitignore_path = repo_dir.join(".gitignore");
     let entry = LOCK_FILENAME;
 
