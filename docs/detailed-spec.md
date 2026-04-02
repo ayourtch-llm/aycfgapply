@@ -533,3 +533,83 @@ Exit code reflects the **final state** across the entire run (all cursor steps c
 - Delta diffs to stdout (when `--interactive` or `--dry-run`)
 - Post-apply mismatch warnings to stderr
 - Final summary to stdout: devices changed, devices skipped (with reasons), errors, warnings
+
+---
+
+## Development Methodology
+
+Implementation follows a **red-green TDD** workflow with agent-based code review:
+
+### 1. Red-Green TDD (Sonnet agents)
+Each implementation stage is developed by Sonnet agents using strict TDD:
+- **Red**: Write a failing test that specifies the desired behavior
+- **Green**: Write the minimal code to make the test pass
+- **Refactor**: Clean up while keeping tests green
+
+Tests should cover:
+- Unit tests for each module (config normalization, flag validation, device filtering,
+  change log generation, commit message formatting, etc.)
+- Integration tests using mock/temp git repos (gix operations: branch validation,
+  tree diffing, commit creation, cursor advancement, linear history check)
+- Integration tests with mock device connections (trait-based, no real SSH)
+- Edge cases from the error handling table
+
+### 2. Code Review (Opus agent)
+Once tests pass for a stage:
+- Commit the code
+- Opus agent reviews for correctness, spec compliance, error handling gaps,
+  and code quality
+- Review feedback is addressed by Sonnet agents
+- Fixes are committed only after all tests pass again
+
+### 3. Implementation Stages
+Follow the stages in order. Each stage should have passing tests before moving to the next.
+
+**Stage 1**: CLI skeleton + flag validation
+- Clap argument parsing with all flags
+- Flag combination validation (reject contradictory combos)
+- Credential resolution (CLI → env → prompt)
+
+**Stage 2**: Git operations (gix)
+- Open repos, validate branches, create cursor branch
+- Read files from branches (blob content at a ref)
+- Diff between branches (blob OID comparison)
+- Create commits, update branch refs
+- Linear history validation
+- Cursor advancement (find next commit)
+- Fast-forward check for current-configs branch
+
+**Stage 3**: Device discovery and matching
+- Fetch and merge device registries from URLs
+- Map serial → Device, apply filters (--only/--skip-devices)
+- Address selection (IPv6 preferred, IPv4 fallback)
+
+**Stage 4**: Config retrieval and ad-hoc detection (Phase 1)
+- Connect to devices, retrieve configs (mock connections for tests)
+- Config normalization
+- Ad-hoc change detection (normalized comparison)
+- Commit retrieved/changed configs
+- `--retrieve-only` exit path
+- `--trust-current-configs` skip path
+
+**Stage 5**: Delta computation and application (Phase 2)
+- Compute deltas with aycicdiff
+- Interactive confirmation flow
+- Change log generation and writing
+- Apply via config_atomic (mock for tests)
+- Post-apply config retrieval and verification
+- Batch processing and commit
+
+**Stage 6**: Cursor advancement loop (Phase 3)
+- Walk linear history, advance cursor
+- Re-run Phase 1 + 2 per cursor step
+- `--direct` mode (skip Phase 3)
+- `--only-devices` cursor advancement behavior
+
+**Stage 7**: Lockfile, signal handling, exit codes, summary reporting
+
+**Stage 8**: End-to-end integration tests
+- Full workflow with mock repos and mock devices
+- All flag combinations that should be rejected
+- Cursor stepping through multiple commits
+- Error scenarios (unreachable devices, apply failures, branch divergence)
