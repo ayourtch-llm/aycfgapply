@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use futures::future::join_all;
 use tracing::{info, warn};
 
 use crate::changelog::{write_changelog, ChangeLogParams};
@@ -183,52 +184,65 @@ pub struct BatchOptions<'a> {
     pub password: &'a str,
     pub connect_timeout: Duration,
     pub cmd_timeout: Duration,
+    /// Number of devices to process concurrently within each batch.
+    /// When `1`, behaviour is identical to the original sequential implementation.
+    pub batch_size: usize,
 }
 
 // ---------------------------------------------------------------------------
 // process_application_batch
 // ---------------------------------------------------------------------------
 
-/// Process a batch of device changes sequentially.
+/// Process a batch of device changes, with optional intra-batch concurrency.
 ///
 /// For each device:
-/// 1. Skip if delta is empty.
-/// 2. Interactive prompt (if enabled and not dry-run).
+/// 1. Skip if delta is empty or target config is invalid.
+/// 2. Interactive prompt (if enabled and not dry-run) — always serial.
 /// 3. Write changelog (if changes_dir is set).
 /// 4. Dry-run: display delta, skip application.
 /// 5. Apply via `apply_device_change`.
+///
+/// When `opts.batch_size > 1` and the run is non-interactive and non-dry-run,
+/// step 5 is executed concurrently for all devices that passed steps 1-3.
+/// Interactive confirmation (step 2) is always performed serially.
 pub async fn process_application_batch(
     changes: &[DeviceChange],
     connector: &dyn DeviceConnector,
     opts: &BatchOptions<'_>,
     make_changelog_params: &dyn Fn(&DeviceChange) -> ChangeLogParams,
 ) -> Vec<ApplyResult> {
-    let mut results = Vec::new();
+    let batch_size = opts.batch_size.max(1);
 
-    for change in changes {
+    // --- Serial pre-processing pass ---
+    // Validates, handles empty deltas, interactive prompts, changelogs, dry-run.
+    // Produces either an early ApplyResult (Skipped) or a DeviceChange to apply.
+    let mut early_results: Vec<(usize, ApplyResult)> = Vec::new();
+    let mut to_apply: Vec<(usize, &DeviceChange)> = Vec::new();
+
+    for (idx, change) in changes.iter().enumerate() {
         let serial = &change.serial;
 
         // Step 1a: Validate target config — skip with warning if invalid
         if !validate_target_config(&change.target_config) {
             warn!("Target config for {serial} failed validation — skipping");
-            results.push(ApplyResult::Skipped {
+            early_results.push((idx, ApplyResult::Skipped {
                 serial: serial.clone(),
                 reason: "target config failed validation".to_string(),
-            });
+            }));
             continue;
         }
 
         // Step 1b: Empty delta → already matches, skip
         if change.delta.trim().is_empty() {
             info!("No changes needed for {serial}");
-            results.push(ApplyResult::Skipped {
+            early_results.push((idx, ApplyResult::Skipped {
                 serial: serial.clone(),
                 reason: "no changes needed (empty delta)".to_string(),
-            });
+            }));
             continue;
         }
 
-        // Step 2: Interactive confirmation (suppressed by dry-run)
+        // Step 2: Interactive confirmation (suppressed by dry-run) — always serial
         if opts.interactive && !opts.dry_run {
             let confirmed = confirm_interactive(
                 serial,
@@ -237,10 +251,10 @@ pub async fn process_application_batch(
                 &change.delta,
             );
             if !confirmed {
-                results.push(ApplyResult::Skipped {
+                early_results.push((idx, ApplyResult::Skipped {
                     serial: serial.clone(),
                     reason: "user declined interactive confirmation".to_string(),
-                });
+                }));
                 continue;
             }
         }
@@ -259,30 +273,56 @@ pub async fn process_application_batch(
         // Step 4: Dry-run → display and skip
         if opts.dry_run {
             println!("DRY RUN — delta for {serial}:\n{}", change.delta);
-            results.push(ApplyResult::Skipped {
+            early_results.push((idx, ApplyResult::Skipped {
                 serial: serial.clone(),
                 reason: "dry-run".to_string(),
-            });
+            }));
             continue;
         }
 
-        // Step 5: Apply
-        let result = apply_device_change(
-            connector,
-            change,
-            opts.safety.clone(),
-            opts.conntype.clone(),
-            opts.username,
-            opts.password,
-            opts.connect_timeout,
-            opts.cmd_timeout,
-        )
-        .await;
-
-        results.push(result);
+        to_apply.push((idx, change));
     }
 
-    results
+    // --- Parallel application pass ---
+    // Process to_apply in sub-chunks of batch_size using join_all.
+    let mut apply_results: Vec<(usize, ApplyResult)> = Vec::new();
+
+    for chunk in to_apply.chunks(batch_size) {
+        let futures: Vec<_> = chunk
+            .iter()
+            .map(|(idx, change)| {
+                let idx = *idx;
+                async move {
+                    let result = apply_device_change(
+                        connector,
+                        change,
+                        opts.safety.clone(),
+                        opts.conntype.clone(),
+                        opts.username,
+                        opts.password,
+                        opts.connect_timeout,
+                        opts.cmd_timeout,
+                    )
+                    .await;
+                    (idx, result)
+                }
+            })
+            .collect();
+
+        let chunk_results = join_all(futures).await;
+        apply_results.extend(chunk_results);
+    }
+
+    // --- Merge results in original device order ---
+    let total = changes.len();
+    let mut ordered: Vec<Option<ApplyResult>> = (0..total).map(|_| None).collect();
+    for (idx, r) in early_results {
+        ordered[idx] = Some(r);
+    }
+    for (idx, r) in apply_results {
+        ordered[idx] = Some(r);
+    }
+    ordered.into_iter().flatten().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -550,6 +590,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         let results = process_application_batch(
             &[change],
@@ -582,6 +623,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         let results = process_application_batch(
             &[change],
@@ -614,6 +656,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         let results = process_application_batch(
             &[change],
@@ -647,6 +690,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         process_application_batch(
             &[change],
@@ -683,6 +727,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         let results = process_application_batch(
             &[change],
@@ -722,6 +767,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         let results = process_application_batch(
             &changes,
@@ -766,6 +812,7 @@ mod tests {
             password: "p",
             connect_timeout: Duration::from_secs(5),
             cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
         };
         let results = process_application_batch(
             &changes,
@@ -778,6 +825,144 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(matches!(results[0], ApplyResult::Failed { .. }), "FCW1 should fail");
         assert!(matches!(results[1], ApplyResult::Applied { .. }), "FCW2 should apply");
+    }
+
+    // ── batch_size > 1 parallel application ──────────────────────────────────
+
+    #[tokio::test]
+    async fn test_batch_size_1_four_devices_sequential_compat() {
+        // batch_size=1 must give results for all 4 devices (backward compat)
+        let post = "version 15.2\nhostname R2\nend\n";
+        let mut map = HashMap::new();
+        for ip in &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+            map.insert(ip.to_string(), MockDeviceResponses::new(post, "IOS 15.2"));
+        }
+        let connector = MockDeviceConnector::new(map);
+        let changes = vec![
+            make_change("FCW1", "10.0.0.1", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW2", "10.0.0.2", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW3", "10.0.0.3", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW4", "10.0.0.4", "hostname R2\n", post, "hostname R1\n"),
+        ];
+        let opts = BatchOptions {
+            interactive: false,
+            dry_run: false,
+            changes_dir: None,
+            safety: ChangeSafety::None,
+            conntype: conn_type(),
+            username: "u",
+            password: "p",
+            connect_timeout: Duration::from_secs(5),
+            cmd_timeout: Duration::from_secs(5),
+            batch_size: 1,
+        };
+        let results = process_application_batch(
+            &changes,
+            &connector,
+            &opts,
+            &dummy_changelog_params,
+        )
+        .await;
+
+        assert_eq!(results.len(), 4);
+        for r in &results {
+            assert!(
+                matches!(r, ApplyResult::Applied { .. }),
+                "Expected Applied, got {:?}",
+                r.serial()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_size_2_four_devices_all_processed() {
+        // batch_size=2 with 4 devices should still return 4 results
+        let post = "version 15.2\nhostname R2\nend\n";
+        let mut map = HashMap::new();
+        for ip in &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+            map.insert(ip.to_string(), MockDeviceResponses::new(post, "IOS 15.2"));
+        }
+        let connector = MockDeviceConnector::new(map);
+        let changes = vec![
+            make_change("FCW1", "10.0.0.1", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW2", "10.0.0.2", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW3", "10.0.0.3", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW4", "10.0.0.4", "hostname R2\n", post, "hostname R1\n"),
+        ];
+        let opts = BatchOptions {
+            interactive: false,
+            dry_run: false,
+            changes_dir: None,
+            safety: ChangeSafety::None,
+            conntype: conn_type(),
+            username: "u",
+            password: "p",
+            connect_timeout: Duration::from_secs(5),
+            cmd_timeout: Duration::from_secs(5),
+            batch_size: 2,
+        };
+        let results = process_application_batch(
+            &changes,
+            &connector,
+            &opts,
+            &dummy_changelog_params,
+        )
+        .await;
+
+        assert_eq!(results.len(), 4);
+        let serials: std::collections::HashSet<_> = results.iter().map(|r| r.serial().to_string()).collect();
+        for sn in &["FCW1", "FCW2", "FCW3", "FCW4"] {
+            assert!(serials.contains(*sn), "missing result for {sn}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_size_2_mixed_success_failure() {
+        // batch_size=2: FCW1 fails, FCW2 succeeds, FCW3 succeeds, FCW4 fails
+        let post = "version 15.2\nhostname R2\nend\n";
+        let mut map = HashMap::new();
+        map.insert(
+            "10.0.0.1".to_string(),
+            MockDeviceResponses::new("", "").with_connect_error("refused"),
+        );
+        map.insert("10.0.0.2".to_string(), MockDeviceResponses::new(post, "IOS"));
+        map.insert("10.0.0.3".to_string(), MockDeviceResponses::new(post, "IOS"));
+        map.insert(
+            "10.0.0.4".to_string(),
+            MockDeviceResponses::new("", "").with_connect_error("refused"),
+        );
+        let connector = MockDeviceConnector::new(map);
+        let changes = vec![
+            make_change("FCW1", "10.0.0.1", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW2", "10.0.0.2", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW3", "10.0.0.3", "hostname R2\n", post, "hostname R1\n"),
+            make_change("FCW4", "10.0.0.4", "hostname R2\n", post, "hostname R1\n"),
+        ];
+        let opts = BatchOptions {
+            interactive: false,
+            dry_run: false,
+            changes_dir: None,
+            safety: ChangeSafety::None,
+            conntype: conn_type(),
+            username: "u",
+            password: "p",
+            connect_timeout: Duration::from_secs(5),
+            cmd_timeout: Duration::from_secs(5),
+            batch_size: 2,
+        };
+        let results = process_application_batch(
+            &changes,
+            &connector,
+            &opts,
+            &dummy_changelog_params,
+        )
+        .await;
+
+        assert_eq!(results.len(), 4);
+        let applied: Vec<_> = results.iter().filter(|r| matches!(r, ApplyResult::Applied { .. })).collect();
+        let failed: Vec<_> = results.iter().filter(|r| matches!(r, ApplyResult::Failed { .. })).collect();
+        assert_eq!(applied.len(), 2, "expected 2 applied");
+        assert_eq!(failed.len(), 2, "expected 2 failed");
     }
 
     // ── Post-apply verification normalization ─────────────────────────────────

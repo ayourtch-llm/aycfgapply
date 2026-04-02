@@ -219,6 +219,7 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
+ "futures",
  "gix",
  "indexmap",
  "regex",

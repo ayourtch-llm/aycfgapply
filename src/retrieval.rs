@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use futures::future::join_all;
+
 use crate::cli::ConnectionType;
 use crate::connector::DeviceConnector;
 use crate::git_ops::{self, ThreadSafeRepo};
@@ -34,10 +36,14 @@ pub struct DeviceState {
 // retrieve_device_configs
 // ---------------------------------------------------------------------------
 
-/// Retrieve running configs (and show version) from a list of devices sequentially.
+/// Retrieve running configs (and show version) from a list of devices.
 ///
 /// `devices` is a slice of `(serial, ip)` pairs — the caller is responsible for
 /// device-registry lookup and IP selection before calling this function.
+///
+/// When `batch_size` > 1, devices are retrieved in chunks using `join_all` for
+/// concurrent retrieval within each chunk.  `batch_size=1` preserves the
+/// original sequential behaviour exactly.
 ///
 /// Returns:
 /// - `(successful_states, failed)` where `failed` is `Vec<(serial, error_reason)>`.
@@ -49,73 +55,88 @@ pub async fn retrieve_device_configs(
     conn_type: ConnectionType,
     connect_timeout: Duration,
     cmd_timeout: Duration,
+    batch_size: usize,
 ) -> (Vec<DeviceState>, Vec<(String, String)>) {
+    let batch_size = batch_size.max(1);
     let mut successful = Vec::new();
     let mut failed = Vec::new();
 
-    for (serial, ip) in devices {
-        // Connect
-        let mut session = match connector
-            .connect(
-                ip,
-                conn_type.clone(),
-                username,
-                password,
-                connect_timeout,
-                cmd_timeout,
-            )
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                failed.push((serial.clone(), format!("connect failed: {e}")));
-                continue;
-            }
-        };
+    for chunk in devices.chunks(batch_size) {
+        // Build one future per device in this chunk.
+        let futures: Vec<_> = chunk
+            .iter()
+            .map(|(serial, ip)| retrieve_single_device(connector, serial, ip, username, password, conn_type.clone(), connect_timeout, cmd_timeout))
+            .collect();
 
-        // show running-config
-        let running_config = match session.run_cmd("show running-config").await {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = session.disconnect().await;
-                failed.push((serial.clone(), format!("show running-config failed: {e}")));
-                continue;
-            }
-        };
+        // Poll all futures in this chunk concurrently (same executor thread — no Send required).
+        let chunk_results = join_all(futures).await;
 
-        // Treat empty normalized config as a retrieval failure
-        if normalize_for_comparison(&running_config).is_empty() {
-            let _ = session.disconnect().await;
-            failed.push((serial.clone(), "show running-config returned empty config".to_string()));
-            continue;
+        for outcome in chunk_results {
+            match outcome {
+                Ok(state) => successful.push(state),
+                Err((serial, reason)) => failed.push((serial, reason)),
+            }
         }
-
-        // show version
-        let show_version = match session.run_cmd("show version").await {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = session.disconnect().await;
-                failed.push((serial.clone(), format!("show version failed: {e}")));
-                continue;
-            }
-        };
-
-        // Disconnect (best-effort)
-        let _ = session.disconnect().await;
-
-        // Parse hostname
-        let hostname = parse_hostname(&running_config);
-
-        successful.push(DeviceState {
-            serial: serial.clone(),
-            ip: ip.clone(),
-            running_config,
-            show_version,
-            hostname,
-        });
     }
 
     (successful, failed)
+}
+
+/// Retrieve config from a single device. Returns `Ok(DeviceState)` on success or
+/// `Err((serial, reason))` on any failure.
+async fn retrieve_single_device(
+    connector: &dyn DeviceConnector,
+    serial: &str,
+    ip: &str,
+    username: &str,
+    password: &str,
+    conn_type: ConnectionType,
+    connect_timeout: Duration,
+    cmd_timeout: Duration,
+) -> Result<DeviceState, (String, String)> {
+    // Connect
+    let mut session = connector
+        .connect(ip, conn_type, username, password, connect_timeout, cmd_timeout)
+        .await
+        .map_err(|e| (serial.to_string(), format!("connect failed: {e}")))?;
+
+    // show running-config
+    let running_config = match session.run_cmd("show running-config").await {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = session.disconnect().await;
+            return Err((serial.to_string(), format!("show running-config failed: {e}")));
+        }
+    };
+
+    // Treat empty normalized config as a retrieval failure
+    if normalize_for_comparison(&running_config).is_empty() {
+        let _ = session.disconnect().await;
+        return Err((serial.to_string(), "show running-config returned empty config".to_string()));
+    }
+
+    // show version
+    let show_version = match session.run_cmd("show version").await {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = session.disconnect().await;
+            return Err((serial.to_string(), format!("show version failed: {e}")));
+        }
+    };
+
+    // Disconnect (best-effort)
+    let _ = session.disconnect().await;
+
+    // Parse hostname
+    let hostname = parse_hostname(&running_config);
+
+    Ok(DeviceState {
+        serial: serial.to_string(),
+        ip: ip.to_string(),
+        running_config,
+        show_version,
+        hostname,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +218,7 @@ mod tests {
         let devices = vec![("FCW1".to_string(), "10.0.0.1".to_string())];
         let (ct, xt) = timeouts();
         let (ok, fail) =
-            retrieve_device_configs(&connector, &devices, "admin", "pass", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "admin", "pass", ssh(), ct, xt, 1).await;
         assert_eq!(ok.len(), 1);
         assert!(fail.is_empty());
         assert_eq!(ok[0].serial, "FCW1");
@@ -212,7 +233,7 @@ mod tests {
         let devices = vec![("FCW1".to_string(), "10.0.0.1".to_string())];
         let (ct, xt) = timeouts();
         let (ok, _) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert_eq!(ok[0].hostname, Some("myrouter".to_string()));
     }
 
@@ -222,7 +243,7 @@ mod tests {
         let devices = vec![("FCW1".to_string(), "10.0.0.1".to_string())];
         let (ct, xt) = timeouts();
         let (ok, _) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert_eq!(ok[0].hostname, None);
     }
 
@@ -237,7 +258,7 @@ mod tests {
         let devices = vec![("FCW1".to_string(), "10.0.0.1".to_string())];
         let (ct, xt) = timeouts();
         let (ok, fail) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert!(ok.is_empty());
         assert_eq!(fail.len(), 1);
         assert_eq!(fail[0].0, "FCW1");
@@ -255,7 +276,7 @@ mod tests {
         let devices = vec![("FCW1".to_string(), "10.0.0.1".to_string())];
         let (ct, xt) = timeouts();
         let (ok, fail) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert!(ok.is_empty());
         assert_eq!(fail.len(), 1);
         assert!(fail[0].1.contains("failed"));
@@ -268,7 +289,7 @@ mod tests {
         let devices = vec![("FCW1".to_string(), "10.0.0.1".to_string())];
         let (ct, xt) = timeouts();
         let (ok, fail) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert!(ok.is_empty());
         assert_eq!(fail.len(), 1);
         assert!(fail[0].1.contains("empty config"));
@@ -297,7 +318,7 @@ mod tests {
         ];
         let (ct, xt) = timeouts();
         let (ok, fail) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert_eq!(ok.len(), 2);
         assert_eq!(fail.len(), 1);
         assert_eq!(fail[0].0, "FCW2");
@@ -309,7 +330,7 @@ mod tests {
         let devices: Vec<(String, String)> = vec![];
         let (ct, xt) = timeouts();
         let (ok, fail) =
-            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt).await;
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
         assert!(ok.is_empty());
         assert!(fail.is_empty());
     }
@@ -453,5 +474,107 @@ mod tests {
         assert!(newly.is_empty());
         assert!(adhoc.is_empty());
         assert!(!stop);
+    }
+
+    // ── batch_size > 1 parallel retrieval ────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_retrieve_batch_size_1_same_as_sequential() {
+        // batch_size=1 must be identical to the original sequential behavior
+        let connector = make_connector(&[
+            ("10.0.0.1", "version 15.2\nhostname R1\nend\n", "IOS"),
+            ("10.0.0.2", "version 15.2\nhostname R2\nend\n", "IOS"),
+        ]);
+        let devices = vec![
+            ("FCW1".to_string(), "10.0.0.1".to_string()),
+            ("FCW2".to_string(), "10.0.0.2".to_string()),
+        ];
+        let (ct, xt) = timeouts();
+        let (ok, fail) =
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 1).await;
+        assert_eq!(ok.len(), 2);
+        assert!(fail.is_empty());
+        let serials: std::collections::HashSet<_> = ok.iter().map(|s| s.serial.clone()).collect();
+        assert!(serials.contains("FCW1"));
+        assert!(serials.contains("FCW2"));
+    }
+
+    #[tokio::test]
+    async fn test_retrieve_batch_size_2_four_devices_returns_all() {
+        // batch_size=2 with 4 devices should still return all 4 results
+        let connector = make_connector(&[
+            ("10.0.0.1", "version 15.2\nhostname R1\nend\n", "IOS"),
+            ("10.0.0.2", "version 15.2\nhostname R2\nend\n", "IOS"),
+            ("10.0.0.3", "version 15.2\nhostname R3\nend\n", "IOS"),
+            ("10.0.0.4", "version 15.2\nhostname R4\nend\n", "IOS"),
+        ]);
+        let devices = vec![
+            ("FCW1".to_string(), "10.0.0.1".to_string()),
+            ("FCW2".to_string(), "10.0.0.2".to_string()),
+            ("FCW3".to_string(), "10.0.0.3".to_string()),
+            ("FCW4".to_string(), "10.0.0.4".to_string()),
+        ];
+        let (ct, xt) = timeouts();
+        let (ok, fail) =
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 2).await;
+        assert_eq!(ok.len(), 4);
+        assert!(fail.is_empty());
+        let serials: std::collections::HashSet<_> = ok.iter().map(|s| s.serial.clone()).collect();
+        for sn in &["FCW1", "FCW2", "FCW3", "FCW4"] {
+            assert!(serials.contains(*sn), "missing serial {sn}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retrieve_batch_size_2_mixed_success_failure() {
+        // batch_size=2, mixed success/failure across batches
+        let mut map = HashMap::new();
+        map.insert(
+            "10.0.0.1".to_string(),
+            MockDeviceResponses::new("version 15.2\nhostname R1\nend\n", "IOS"),
+        );
+        map.insert(
+            "10.0.0.2".to_string(),
+            MockDeviceResponses::new("", "").with_connect_error("refused"),
+        );
+        map.insert(
+            "10.0.0.3".to_string(),
+            MockDeviceResponses::new("version 15.2\nhostname R3\nend\n", "IOS"),
+        );
+        map.insert(
+            "10.0.0.4".to_string(),
+            MockDeviceResponses::new("version 15.2\nhostname R4\nend\n", "IOS"),
+        );
+        let connector = MockDeviceConnector::new(map);
+        let devices = vec![
+            ("FCW1".to_string(), "10.0.0.1".to_string()),
+            ("FCW2".to_string(), "10.0.0.2".to_string()),
+            ("FCW3".to_string(), "10.0.0.3".to_string()),
+            ("FCW4".to_string(), "10.0.0.4".to_string()),
+        ];
+        let (ct, xt) = timeouts();
+        let (ok, fail) =
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 2).await;
+        assert_eq!(ok.len(), 3, "expected 3 successes");
+        assert_eq!(fail.len(), 1, "expected 1 failure");
+        assert_eq!(fail[0].0, "FCW2");
+    }
+
+    #[tokio::test]
+    async fn test_retrieve_batch_size_larger_than_devices() {
+        // batch_size > number of devices — all in one batch, should still work
+        let connector = make_connector(&[
+            ("10.0.0.1", "version 15.2\nhostname R1\nend\n", "IOS"),
+            ("10.0.0.2", "version 15.2\nhostname R2\nend\n", "IOS"),
+        ]);
+        let devices = vec![
+            ("FCW1".to_string(), "10.0.0.1".to_string()),
+            ("FCW2".to_string(), "10.0.0.2".to_string()),
+        ];
+        let (ct, xt) = timeouts();
+        let (ok, fail) =
+            retrieve_device_configs(&connector, &devices, "u", "p", ssh(), ct, xt, 10).await;
+        assert_eq!(ok.len(), 2);
+        assert!(fail.is_empty());
     }
 }

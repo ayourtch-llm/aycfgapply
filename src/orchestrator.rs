@@ -303,6 +303,7 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
             ctx.config.connection_type.clone(),
             ctx.config.connect_timeout,
             ctx.config.cmd_timeout,
+            ctx.config.batch_size.max(1),
         )
         .await;
 
@@ -487,6 +488,7 @@ async fn run_one_pass(ctx: &PassContext<'_>) -> Result<PassResult, OrchestratorE
             password: &ctx.config.password,
             connect_timeout: ctx.config.connect_timeout,
             cmd_timeout: ctx.config.cmd_timeout,
+            batch_size: ctx.config.batch_size.max(1),
         };
 
         let target_path_str = ctx.target_configs_path().to_string_lossy().to_string();
