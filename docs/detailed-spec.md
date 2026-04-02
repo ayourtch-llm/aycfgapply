@@ -239,6 +239,9 @@ suboptimal for platform-specific defaults. This is a documented limitation.
 ### Phase 2: Write — Delta Computation and Application
 
 14. **Process application set in batches** (batch size = `--batch-size`, parallel within batch):
+    - Devices that failed retrieval in Phase 1 remain in the application set — the
+      Phase 2 connection attempt serves as an implicit retry. If the device is still
+      unreachable, it fails again at step 14j and is skipped.
     - For up to N devices from the application set, process concurrently:
       a. Read target config from target-configs repo (at `target-cursor-branch`,
          or `target-latest-branch` if `--direct`)
@@ -463,9 +466,9 @@ tree objects. Write operations (commits, ref updates) are serialized after
 the parallel phase completes.
 
 When `--interactive` is used, the execution order within a batch is:
-1. Compute deltas for all N devices in parallel (steps 14a-14e)
-2. Prompt the user sequentially for each device (step 14f), one at a time
-3. For confirmed devices, apply in parallel (steps 14i-14m)
+1. Compute deltas for all N devices in parallel (steps 14a-14f)
+2. Prompt the user sequentially for each device (step 14g), one at a time
+3. For confirmed devices, write change logs and apply in parallel (steps 14h-14n)
 
 This way delta computation is fast, the user reviews each change before it goes
 out, and application proceeds concurrently for all confirmed devices.
