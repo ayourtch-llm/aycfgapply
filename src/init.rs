@@ -16,7 +16,7 @@ use crate::retrieval::retrieve_device_configs;
 // ---------------------------------------------------------------------------
 
 /// All configuration needed for a single run of `aycfginit`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InitConfig {
     /// Branch to commit retrieved configs to.
     pub branch: String,
@@ -38,6 +38,23 @@ pub struct InitConfig {
     pub only_devices: Option<Vec<String>>,
     /// Exclude these serials.
     pub skip_devices: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for InitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitConfig")
+            .field("branch", &self.branch)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("connection_type", &self.connection_type)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("cmd_timeout", &self.cmd_timeout)
+            .field("batch_size", &self.batch_size)
+            .field("prefer_ipv4", &self.prefer_ipv4)
+            .field("only_devices", &self.only_devices)
+            .field("skip_devices", &self.skip_devices)
+            .finish()
+    }
 }
 
 impl Default for InitConfig {
@@ -135,7 +152,7 @@ pub async fn run_init(
             repo,
             &config.branch,
             &files,
-            "aycfginit: initial config snapshot",
+            &format!("aycfginit: retrieved configs from {} devices", files.len()),
             "aycfginit",
             "aycfginit@localhost",
         )
