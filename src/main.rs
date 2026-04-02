@@ -1,5 +1,6 @@
 mod cli;
 mod credentials;
+mod devices;
 mod git_ops;
 mod lockfile;
 

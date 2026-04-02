@@ -111,6 +111,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "gix",
+ "indexmap",
  "rpassword",
  "tempfile",
  "tracing",
