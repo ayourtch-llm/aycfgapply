@@ -219,19 +219,19 @@ async fn test_e2e_direct_mode_full_workflow() {
     let target_repo = open_ts_repo(target_td.path());
     let current_repo = open_ts_repo(current_td.path());
 
-    // Mock: devices return "old" config on retrieval, "new" config post-apply
-    // The mock session returns the same running_config for both show running-config calls.
-    // We use "old" for retrieval (Phase 1) so no ad-hoc change is detected.
-    // After apply, the session again returns "old" but that's fine — it tests the
-    // post-apply mismatch warning path. To avoid mismatch, return the new config.
+    // Mock: devices return "old" config on retrieval (Phase 1) so no ad-hoc change is detected.
+    // After config_atomic, post_apply_running_config returns the "new" target config so
+    // Phase 2 post-apply verification passes cleanly with no mismatch warning.
     let mut responses = HashMap::new();
     responses.insert(
         "10.0.0.1".to_string(),
-        MockDeviceResponses::new(&ios_cfg("FCW1-old"), "IOS 15.2"),
+        MockDeviceResponses::new(&ios_cfg("FCW1-old"), "IOS 15.2")
+            .with_post_apply_running_config(ios_cfg("FCW1-new")),
     );
     responses.insert(
         "10.0.0.2".to_string(),
-        MockDeviceResponses::new(&ios_cfg("FCW2-old"), "IOS 15.2"),
+        MockDeviceResponses::new(&ios_cfg("FCW2-old"), "IOS 15.2")
+            .with_post_apply_running_config(ios_cfg("FCW2-new")),
     );
     let connector = build_mock_connector(responses);
     let device_map = make_device_map(&[("FCW1", "10.0.0.1"), ("FCW2", "10.0.0.2")]);
@@ -255,6 +255,11 @@ async fn test_e2e_direct_mode_full_workflow() {
         summary.devices_changed
     );
     assert!(summary.devices_failed.is_empty(), "no failures expected");
+    assert!(
+        summary.warnings.is_empty(),
+        "no warnings expected (post-apply configs match target), got: {:?}",
+        summary.warnings
+    );
 
     // A new commit should exist in current-configs
     let new_commit_count = count_commits(current_td.path(), "current");
@@ -568,9 +573,14 @@ async fn test_e2e_cursor_mode_two_steps() {
 
     // Both devices should eventually be updated
     assert!(
-        summary.devices_changed.contains(&"FCW1".to_string())
-            || summary.devices_changed.contains(&"FCW2".to_string()),
-        "at least one device should be changed"
+        summary.devices_changed.contains(&"FCW1".to_string()),
+        "FCW1 should be changed after cursor steps, got: {:?}",
+        summary.devices_changed
+    );
+    assert!(
+        summary.devices_changed.contains(&"FCW2".to_string()),
+        "FCW2 should be changed after cursor steps, got: {:?}",
+        summary.devices_changed
     );
 
     // Verify cursor branch has advanced to HEAD of main
@@ -653,14 +663,10 @@ async fn test_e2e_stop_on_adhoc_changes() {
         other => panic!("Expected AdhocChangesDetected, got: {:?}", other),
     }
 
-    // The newly-retrieved commit should NOT be present (FCW1 was not newly retrieved,
-    // it was an ad-hoc change). But we expect that no extra application commits were made.
-    // The ad-hoc change should not be committed (stop_on_adhoc_changes stops before that).
+    // Ad-hoc changes detected before any apply step — no new commits should be made.
     let commits_after = count_commits(current_td.path(), "current");
-    // No new application commits
-    // (There may be 0 newly-retrieved commits since FCW1 already existed in current-configs)
-    assert!(
-        commits_after <= initial_commits + 1,
+    assert_eq!(
+        commits_after, initial_commits,
         "ad-hoc changes should not be committed (was {initial_commits}, now {commits_after})"
     );
 }
@@ -762,12 +768,15 @@ async fn test_e2e_empty_delta_skips_device() {
     let connector = MockDeviceConnector::always_fail();
     let device_map = make_device_map(&[("FCW1", "10.0.0.1")]);
 
-    let cfg = default_config(
+    let mut cfg = default_config(
         target_td.path().to_path_buf(),
         current_td.path().to_path_buf(),
         "main",
         "current",
     );
+    // trust_current_configs: skip device retrieval and rely on the stored current configs.
+    // This makes intent explicit and avoids dependence on blob OID content-addressing details.
+    cfg.trust_current_configs = true;
 
     let summary = run_orchestrator(cfg, &connector, device_map, &target_repo, &current_repo)
         .await
@@ -1074,5 +1083,83 @@ async fn test_e2e_post_apply_mismatch_warning() {
         has_mismatch_warning,
         "expected post-apply mismatch warning in summary, got: {:?}",
         summary.warnings
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 13 (A6): Serial in target-configs but not in device registry is skipped
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_e2e_serial_not_in_registry() {
+    let target_td = TempDir::new().unwrap();
+    let current_td = TempDir::new().unwrap();
+
+    // Target-configs has FCW1 (known) and FCW_UNKNOWN (not in registry)
+    setup_target_repo(
+        target_td.path(),
+        "main",
+        &[
+            ("FCW1.cfg", &ios_cfg("FCW1-target")),
+            ("FCW_UNKNOWN.cfg", &ios_cfg("FCW-UNKNOWN-target")),
+        ],
+    );
+    // Current-configs has old config for FCW1 only
+    setup_current_repo(
+        current_td.path(),
+        "current",
+        &[("FCW1.cfg", &ios_cfg("FCW1-old"))],
+    );
+
+    let target_repo = open_ts_repo(target_td.path());
+    let current_repo = open_ts_repo(current_td.path());
+
+    // Device map only contains FCW1 — FCW_UNKNOWN is not registered
+    let mut responses = HashMap::new();
+    responses.insert(
+        "10.0.0.1".to_string(),
+        MockDeviceResponses::new(&ios_cfg("FCW1-old"), "IOS 15.2")
+            .with_post_apply_running_config(ios_cfg("FCW1-target")),
+    );
+    let connector = build_mock_connector(responses);
+    let device_map = make_device_map(&[("FCW1", "10.0.0.1")]);
+
+    let cfg = default_config(
+        target_td.path().to_path_buf(),
+        current_td.path().to_path_buf(),
+        "main",
+        "current",
+    );
+
+    let summary = run_orchestrator(cfg, &connector, device_map, &target_repo, &current_repo)
+        .await
+        .expect("should succeed even with unknown serial in target-configs");
+
+    // FCW1 should be changed
+    assert!(
+        summary.devices_changed.contains(&"FCW1".to_string()),
+        "FCW1 should be changed, got: {:?}",
+        summary.devices_changed
+    );
+
+    // FCW_UNKNOWN should be skipped with "not in registry" reason
+    let unknown_skipped = summary
+        .devices_skipped
+        .iter()
+        .any(|(s, r)| s == "FCW_UNKNOWN" && r.contains("not in registry"));
+    assert!(
+        unknown_skipped,
+        "FCW_UNKNOWN should be skipped with 'not in registry' reason, got skipped: {:?}",
+        summary.devices_skipped
+    );
+
+    // FCW_UNKNOWN must not appear as changed or failed
+    assert!(
+        !summary.devices_changed.contains(&"FCW_UNKNOWN".to_string()),
+        "FCW_UNKNOWN should not be in changed list"
+    );
+    assert!(
+        !summary.devices_failed.iter().any(|(s, _)| s == "FCW_UNKNOWN"),
+        "FCW_UNKNOWN should not be in failed list"
     );
 }

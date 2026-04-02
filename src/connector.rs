@@ -63,6 +63,9 @@ pub struct MockDeviceResponses {
     pub running_config: String,
     /// Output to return for `show version`.
     pub show_version: String,
+    /// If `Some(cfg)`, returned for `show running-config` calls AFTER `config_atomic` has been called.
+    /// This lets tests distinguish Phase 1 retrieval from Phase 2 post-apply retrieval.
+    pub post_apply_running_config: Option<String>,
     /// If `Some(msg)`, every `connect()` call for this IP returns an error with this message.
     pub connect_error: Option<String>,
     /// If `Some(msg)`, every `run_cmd()` returns an error with this message.
@@ -75,6 +78,7 @@ impl MockDeviceResponses {
         Self {
             running_config: running_config.into(),
             show_version: show_version.into(),
+            post_apply_running_config: None,
             connect_error: None,
             cmd_error: None,
         }
@@ -89,6 +93,12 @@ impl MockDeviceResponses {
     /// Mark as failing with a command error.
     pub fn with_cmd_error(mut self, msg: impl Into<String>) -> Self {
         self.cmd_error = Some(msg.into());
+        self
+    }
+
+    /// Set the config returned for `show running-config` after `config_atomic` is called.
+    pub fn with_post_apply_running_config(mut self, cfg: impl Into<String>) -> Self {
+        self.post_apply_running_config = Some(cfg.into());
         self
     }
 }
@@ -147,7 +157,9 @@ impl DeviceConnector for MockDeviceConnector {
         Ok(Box::new(MockDeviceSession {
             running_config: resp.running_config.clone(),
             show_version: resp.show_version.clone(),
+            post_apply_running_config: resp.post_apply_running_config.clone(),
             cmd_error: resp.cmd_error.clone(),
+            config_applied: false,
             disconnected: false,
         }))
     }
@@ -157,7 +169,11 @@ impl DeviceConnector for MockDeviceConnector {
 pub struct MockDeviceSession {
     running_config: String,
     show_version: String,
+    /// If set, returned for `show running-config` after `config_atomic` has been called.
+    post_apply_running_config: Option<String>,
     cmd_error: Option<String>,
+    /// Tracks whether `config_atomic` has been called at least once.
+    config_applied: bool,
     disconnected: bool,
 }
 
@@ -171,7 +187,17 @@ impl DeviceSession for MockDeviceSession {
             return Err(err.clone().into());
         }
         let output = match cmd.trim() {
-            "show running-config" => self.running_config.clone(),
+            "show running-config" => {
+                if self.config_applied {
+                    if let Some(ref post) = self.post_apply_running_config {
+                        post.clone()
+                    } else {
+                        self.running_config.clone()
+                    }
+                } else {
+                    self.running_config.clone()
+                }
+            }
             "show version" => self.show_version.clone(),
             other => format!("% Unknown command: {other}"),
         };
@@ -185,6 +211,7 @@ impl DeviceSession for MockDeviceSession {
         if let Some(ref err) = self.cmd_error {
             return Err(err.clone().into());
         }
+        self.config_applied = true;
         Ok("config applied".to_string())
     }
 
