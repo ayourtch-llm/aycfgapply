@@ -38,6 +38,7 @@ Optional:
   --direct                        Skip cursor stepping; diff target-latest vs current-latest directly
   --trust-current-configs         Skip the read-connection phase; use the current-configs repo
                                   as-is for delta computation (no device retrieval or ad-hoc check)
+  --force                         Override a stale lockfile (check PID/timestamp before using)
   --prefer-ipv4                   Prefer IPv4 when connecting to devices [default: prefer IPv6]
   --only-devices <SERIAL>...      Only process these devices (comma-separated or repeated)
   --skip-devices <SERIAL>...      Exclude these devices (comma-separated or repeated)
@@ -58,7 +59,27 @@ Optional:
   --dry-run                       Compute and display deltas without applying
 
 Credential resolution order: CLI flags → environment variables → interactive prompt.
+Credentials are resolved once at startup (Phase 0) and reused for all connections.
 ```
+
+### Flag Validation (checked at startup)
+
+The following combinations are rejected with an error:
+
+| Combination | Reason |
+|---|---|
+| `--trust-current-configs` + `--stop-on-adhoc-changes` | Can't detect ad-hoc changes without device retrieval |
+| `--trust-current-configs` + `--retrieve-only` | Can't retrieve without connecting |
+| `--trust-current-configs` + `--check-all-devices` | Can't check devices without connecting |
+| `--only-devices` + `--skip-devices` | Contradictory filters |
+| `--rebuild-interfaces` + `--bounce-interfaces` | Mutually exclusive delta modes |
+
+The following combinations are handled gracefully:
+
+| Combination | Behavior |
+|---|---|
+| `--dry-run` + `--interactive` | `--dry-run` suppresses interactive prompts (nothing to confirm) |
+| `--retrieve-only` + `--dry-run` | `--dry-run` has no effect (no application phase); no warning |
 
 ---
 
@@ -70,13 +91,26 @@ Contains `.cfg` files at the **repo root**, one per device. Files are named **`<
 ### current-configs repo
 Same structure — flat, `<serial>.cfg` at root. Maintained by this tool: configs are retrieved from devices and committed here.
 
+Commits to `current-latest-branch` are always **fast-forward**. If the branch has
+diverged (e.g., someone manually committed to it from another source), the tool exits
+with an error (code 4) rather than force-pushing or creating merge commits.
+
 ### Mapping .cfg files to devices
 Straightforward: the filename (minus `.cfg` extension) **is** the device serial number. The aycallhome device registry maps serial → Device { last_ipv4, last_ipv6, ... }, so we look up the IP directly from the serial embedded in the filename.
 
 If a serial from a `.cfg` file is not found in the device registry, the device is skipped (unknown/unregistered). If a device has no IP (both `last_ipv4` and `last_ipv6` are None), it is skipped (unreachable).
 
 ### Concurrent run prevention
-On startup, create a lockfile `.aycfgapply.lock` in the current-configs repo directory. If the lockfile already exists, exit with an error. The lockfile is removed on exit, including on SIGINT/SIGTERM (via signal handler).
+On startup, create a lockfile `.aycfgapply.lock` in the current-configs repo directory.
+The lockfile contains the PID and timestamp of the process that created it. If the
+lockfile already exists:
+- Display the PID and timestamp from the lockfile in the error message
+- Exit with error (code 4)
+- Use `--force` to override a stale lockfile
+
+The lockfile is removed on normal exit and on SIGINT/SIGTERM (via signal handler).
+If the process is killed with SIGKILL or crashes, the lockfile remains — use `--force`
+to recover.
 
 ---
 
@@ -84,45 +118,59 @@ On startup, create a lockfile `.aycfgapply.lock` in the current-configs repo dir
 
 ### Phase 0: Initialization and Validation
 
-1. **Acquire lockfile** in the current-configs repo directory. Exit if already locked.
+1. **Validate flag combinations** (see Flag Validation table above).
 
-2. **Open repositories** (gix):
+2. **Resolve credentials**: if `--username` or `--password` are not provided via CLI flags
+   or environment variables, prompt interactively. Store for reuse across all connections.
+
+3. **Acquire lockfile** in the current-configs repo directory. Write PID and timestamp.
+   Exit if already locked (unless `--force`).
+
+4. **Open repositories** (gix):
    - Open `target-configs` repo at `--target-configs` path
    - Open `current-configs` repo at `--current-configs` path
-   - For thread safety, use `Repository::into_sync()` to get `Send+Sync` handles.
+   - Use `Repository::into_sync()` to get `Send+Sync` handles.
+   - Per-task access: call `.to_thread_local()` on the sync handle within each tokio task.
 
-3. **Validate branches**:
+5. **Validate branches**:
    - `target-latest-branch` must exist in target-configs → error if not
    - `current-latest-branch` must exist in current-configs → error if not
 
-4. **Ensure target-cursor-branch** (even when `--direct`; useful for subsequent non-direct runs):
+6. **Ensure target-cursor-branch** (even when `--direct`; useful for subsequent non-direct runs):
    - If `target-cursor-branch` exists in target-configs, use it
    - If not, create it pointing to the same commit as `target-latest-branch`
 
-5. **Validate linear history** (non-direct mode only):
-   - Walk all commits from `target-cursor-branch` to `target-latest-branch`
-   - If any merge commits are encountered, exit with error:
+7. **Validate linear history** (non-direct mode only):
+   - Walk all commits from `target-latest-branch` backwards to `target-cursor-branch`
+     using gix's revision walk. `target-cursor-branch` must be an ancestor of
+     `target-latest-branch`; if not, exit with error.
+   - If any merge commits (commits with >1 parent) are encountered, exit with error:
      `"Non-linear history between cursor and latest. Use --direct or rebase."`
-   - This check runs **before** any device contact, so we fail fast.
+   - This check validates the **entire** cursor-to-latest path upfront, before any
+     device contact, so we never end up stuck mid-way through a non-linear history.
 
-6. **Load device registry**:
+8. **Load device registry**:
    - Fetch device data from each `--device-urls` URL using `aycallhome::load_devices_ordered()`
-   - Merge using newest-`last_seen` strategy (same as `AddressMapCache`)
+   - If **all** URLs fail, exit with error (code 4) — cannot proceed without device IPs
+   - Merge using newest-`last_seen` strategy (same as `AddressMapCache`).
+     Tie-break on equal timestamps: last URL wins (deterministic).
    - Result: serial → Device map (direct lookup by filename)
 
-7. **Discover target configs**:
+9. **Discover target configs**:
    - List all `.cfg` files in target-configs at `target-cursor-branch` (or `target-latest-branch` if `--direct`)
    - For each `<serial>.cfg` file, look up serial in the device registry
    - Apply `--only-devices` / `--skip-devices` filters
    - Filter to only devices that have reachability info (non-None `last_ipv4` or `last_ipv6`)
    - Report skipped devices (serial not in registry, no IP, filtered out)
+   - If zero devices remain after filtering: exit with code 0 (nothing to do)
 
-8. **Determine change set**:
-   - If `--direct`: diff `target-latest-branch` (target) vs `current-latest-branch` (current)
-   - Else: diff `target-cursor-branch` (target) vs `current-latest-branch` (current)
-   - The diff is per-file: for each `.cfg` that differs, that device needs changes
-   - If `--check-all-devices`: the device set expands to ALL reachable target devices
-     (not just those with diffs). Otherwise, only devices in the change set are contacted.
+10. **Determine change set**:
+    - If `--direct`: diff `target-latest-branch` (target) vs `current-latest-branch` (current)
+    - Else: diff `target-cursor-branch` (target) vs `current-latest-branch` (current)
+    - The diff uses **blob OID comparison** (not content diff) for efficiency
+    - For each `.cfg` file with a different blob OID, that device needs changes
+    - If `--check-all-devices`: the device set expands to ALL reachable target devices
+      (not just those with diffs). Otherwise, only devices in the change set are contacted.
 
 **Note on first run**: When the cursor branch is newly created (pointing at `target-latest-branch`),
 cursor == latest, so the diff covers the full gap between target-latest and current-latest.
@@ -133,36 +181,38 @@ will be stepped through one at a time.
 
 **Skipped entirely if `--trust-current-configs` is set.** In that case, the repo contents
 are used as-is for delta computation and no device connections are opened in this phase.
+Note: `show_version` will not be available for aycicdiff — delta computation may be slightly
+suboptimal for platform-specific defaults. This is a documented limitation.
 
-9. **Process device set in batches** (batch size = `--batch-size`, parallel within batch):
-   - For up to N devices concurrently:
-     a. **Connect** via `CiscoIosConn::with_timeouts()` using provided credentials.
-        Address selection: prefer IPv6 (`last_ipv6`), fall back to IPv4 (`last_ipv4`).
-        If `--prefer-ipv4` is set, reverse the preference.
-     b. Run `show running-config` — store raw output
-     c. Run `show version` — cache output for later use by aycicdiff
-     d. **Disconnect**
-     e. If connection fails → log error, skip this device, continue with others
+11. **Process device set in batches** (batch size = `--batch-size`, parallel within batch):
+    - For up to N devices concurrently:
+      a. **Connect** via `CiscoIosConn::with_timeouts()` using resolved credentials.
+         Address selection: prefer IPv6 (`last_ipv6`), fall back to IPv4 (`last_ipv4`).
+         If `--prefer-ipv4` is set, reverse the preference.
+      b. Run `show running-config` — store raw output
+      c. Run `show version` — cache output for later use by aycicdiff
+      d. **Disconnect**
+      e. If connection fails → log error, skip this device, continue with others
 
-10. **Update current-configs repo**:
+12. **Update current-configs repo**:
     - For each device where we successfully retrieved config:
       - If no `<serial>.cfg` exists at `current-latest-branch`:
         - Write the raw `show running-config` output as `<serial>.cfg`
         - Mark as "newly retrieved"
       - If `<serial>.cfg` already exists:
         - Compare retrieved config with stored version using **normalized comparison**
-          (ignore timestamp header lines and whitespace-only differences)
         - If different:
           - If `--stop-on-adhoc-changes`: report differences and exit (exit code 3)
           - Else: update the file with raw output, mark as "ad-hoc change detected"
     - Commit newly retrieved configs (if any): `"Retrieve initial configs from devices: <device-list>"`
     - Commit ad-hoc changes (if any): `"Record ad-hoc on-device changes: <device-list>"`
+    - Commits use the system git config for author/committer identity.
 
-11. **If `--retrieve-only`**: print summary and exit (exit code 0). No delta computation.
+13. **If `--retrieve-only`**: print summary and exit (exit code 0). No delta computation.
 
 ### Phase 2: Write — Delta Computation and Application
 
-12. **Process devices in batches** (batch size = `--batch-size`, parallel within batch):
+14. **Process devices in batches** (batch size = `--batch-size`, parallel within batch):
     - For up to N devices from the change set, process concurrently:
       a. Read target config from target-configs repo (at `target-cursor-branch`,
          or `target-latest-branch` if `--direct`)
@@ -176,7 +226,7 @@ are used as-is for delta computation and no device connections are opened in thi
          - `show_version` = cached output from Phase 1 (or None if `--trust-current-configs`)
          - `options` = DeltaOptions { rebuild_changed_interfaces, bounce_changed_interfaces }
       e. If delta is empty → device already matches, skip
-      f. If `--interactive`:
+      f. If `--interactive` (suppressed when `--dry-run`):
          - Display the delta to stdout (interactive prompts are serialized, one at a time)
          - Prompt: `"Apply this change to <serial> [<hostname>] (<IP>)? [y/N]: "`
          - If not confirmed → skip this device
@@ -191,37 +241,58 @@ are used as-is for delta computation and no device connections are opened in thi
          - Run `show running-config`
          - Store raw output as `<serial>.cfg` in current-configs
       l. **Post-apply verification**:
-         - Normalize the post-change config and compare against target config
+         - Normalize the post-change config (strip header, trailing `end`, trailing
+           whitespace per line)
+         - Normalize the target config (strip trailing `end` if present, trailing
+           whitespace per line)
+         - Compare the normalized versions (strict textual comparison)
          - If they don't match: log a warning (`"Post-apply config mismatch for <serial>"`)
          - The mismatched config is still committed; the next run will pick up the remaining diff
       m. **Disconnect**
       n. If connection or application fails → log error, **skip** this device, continue with next
 
-13. **Commit batch results**:
+15. **Commit batch results**:
     - After each batch, commit changed files in current-configs to `current-latest-branch`
     - Message: `"Apply config changes: <device-list>"`
+    - Device list uses full serial numbers. If >20 devices, truncate with `"... and N more"`.
 
-14. **Repeat** until no more devices differ between target-cursor and current-latest.
+16. **Single pass**: Each cursor position gets exactly one pass through the change set.
+    Devices that still diverge after application (e.g., device auto-rewrites certain
+    lines) are logged as "not converged" but the tool moves on. The next run of the
+    tool will pick up remaining differences.
 
 ### Phase 3: Cursor Advancement (non-direct mode only)
 
-15. **Advance cursor**:
-    - Walk commits from `target-cursor-branch` to `target-latest-branch`
-      (chronological order, oldest first, using topological sort)
+17. **Advance cursor**:
+    - Walk commits from `target-latest-branch` backwards to `target-cursor-branch`
+      to find the commit path (already validated as linear in step 7)
+    - Find the next commit after cursor in chronological order (the commit whose
+      parent is the current cursor position)
     - If there are more commits:
-      a. Advance `target-cursor-branch` by one commit (fast-forward to next)
+      a. Advance `target-cursor-branch` to the next commit
       b. Go back to Phase 1 (re-sync current configs, compute new deltas for this commit's changes)
 
-16. **Repeat** until `target-cursor-branch` equals `target-latest-branch`.
+18. **Repeat** until `target-cursor-branch` equals `target-latest-branch`.
 
 When `--direct` is used, this phase is skipped entirely — the tool diffs `target-latest-branch`
 against `current-latest-branch` as an aggregate and applies everything in one pass.
 
+**Warning**: When using `--only-devices` or `--skip-devices` with cursor mode, the cursor
+advances even for commits that don't affect the filtered devices. Changes to non-filtered
+devices in those commits are skipped. Run without filters afterward to apply remaining changes.
+
 ### Phase 4: Completion
 
-17. **Release lockfile**.
+19. **Release lockfile**.
 
-18. **Print summary** to stdout: devices changed, devices skipped (with reasons), errors, warnings.
+20. **Print summary** to stdout: devices changed, devices skipped (with reasons), errors, warnings.
+
+21. **Exit code** reflects the final state across the entire run (all cursor steps):
+    - 0 if all devices succeeded or no changes were needed
+    - 1 if some devices succeeded and some failed/skipped
+    - 2 if all devices failed
+    - 3 if aborted due to `--stop-on-adhoc-changes`
+    - 4 if a fatal error occurred
 
 ---
 
@@ -232,16 +303,23 @@ Configs are stored **raw** — the full `show running-config` output, including 
 timestamp header (e.g., `Building configuration...` / `Current configuration : NNN bytes`)
 and trailing `end` line. This preserves the exact device output for audit purposes.
 
-### Comparison
-When comparing configs (ad-hoc change detection, delta computation), the raw output
-is **normalized** before comparison:
+### Normalization
+When comparing configs, the raw output is **normalized**:
 - Strip leading timestamp/header lines (everything before the first line starting
-  with `version ` or `service `)
+  with `version ` or `service ` — note the trailing space to avoid substring matches)
 - Strip trailing `end` line and any blank lines after it
-- Ignore whitespace-only differences
+- Strip trailing whitespace from each line
 
-This ensures that irrelevant metadata changes (byte count, timestamps) don't trigger
-false positives while the stored files remain faithful to device output.
+Leading whitespace (indentation) is **preserved** — it is semantically significant
+in IOS configs (denotes hierarchy).
+
+Blank-line-only differences (e.g., extra empty lines between sections) are ignored.
+
+### Normalization for post-apply verification
+- **Device output (post-apply)**: strip header, strip trailing `end`, strip trailing whitespace per line
+- **Target config (from repo)**: strip trailing `end` if present, strip trailing whitespace per line
+
+Both sides are then compared with strict textual equality.
 
 ---
 
@@ -269,11 +347,14 @@ could time out between phases.
 **Race condition note**: Between Connection 1 (read) and Connection 2 (write), another
 operator or automation could change the device config. The delta was computed against
 a potentially stale config. This is a known limitation; the window is small and the
-post-apply verification (step 12l) will flag any unexpected divergence.
+post-apply verification (step 14l) will flag any unexpected divergence.
 
 ### When `--trust-current-configs` is set
 Connection 1 is skipped entirely. Only Connection 2 is used (for application and
 post-change retrieval). The repo contents are trusted for delta computation.
+Limitation: `show_version` is not available, so aycicdiff cannot apply platform-specific
+default filtering. The delta may include unnecessary commands that are already defaults
+on the target platform.
 
 ### When `--dry-run` is set
 Connection 1 runs normally (config retrieval). Connection 2 is skipped (no application).
@@ -290,6 +371,11 @@ batch of N devices, processing is **concurrent** (tokio tasks):
 - Phase 1: up to N connections opened in parallel, configs retrieved in parallel
 - Phase 2: delta computation runs in parallel; device connections and application
   happen concurrently across devices in the batch
+
+Per-task gix access: each tokio task calls `.to_thread_local()` on the
+`ThreadSafeRepository` handle to get a task-local `Repository` for reading
+tree objects. Write operations (commits, ref updates) are serialized after
+the parallel phase completes.
 
 When `--interactive` is used, the confirmation prompts are serialized (one device
 at a time on stdin/stdout). Delta computation may still run in parallel, but the
@@ -319,10 +405,10 @@ The file contains the delta commands with IOS-comment metadata prepended:
 ! IP: 2001:db8::1
 ! Target configs repo: /path/to/target-configs
 ! Target branch: production
-! Target commit: a1b2c3d4 ("Update VLAN config for building 3")
+! Target commit: a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2 ("Update VLAN config for building 3")
 ! Current configs repo: /path/to/current-configs
 ! Current branch: live
-! Current commit: e5f6g7h8 ("Record ad-hoc on-device changes: FCW2145L0AB")
+! Current commit: e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6 ("Record ad-hoc on-device changes: FCW2145L0AB")
 ! Mode: direct
 ! Delta options: rebuild_changed_interfaces=false, bounce_changed_interfaces=false
 ! Safety: none
@@ -335,6 +421,8 @@ interface Vlan300
 
 The `!` comment prefix is native IOS comment syntax, so the file is a valid IOS
 config snippet that can be manually applied if needed.
+
+Commit hashes use full OIDs (40 hex characters) for reproducibility.
 
 Hostname is derived from the device's running config (`hostname` line); falls back
 to `Device.hostname` from the aycallhome registry if parsing fails.
@@ -352,10 +440,12 @@ If the directory does not exist, create it (including parents).
 
 ### gix (gitoxide)
 - `gix::open(path)` — open repos
-- `repo.into_sync()` — get thread-safe `Send+Sync` handle
+- `repo.into_sync()` — get thread-safe `ThreadSafeRepository` handle
+- `.to_thread_local()` — get per-task `Repository` for reading objects
 - `repo.find_reference(name)` — validate/find branches
-- `repo.commit(...)` — create commits
-- Tree traversal and diff APIs for comparing branches
+- `repo.commit(...)` — create commits (uses system git config for author identity)
+- Tree traversal and blob OID comparison for diffing branches
+- Revision walk for linear history validation and cursor advancement
 - Reference updates for cursor advancement
 
 ### aycallhome
@@ -393,11 +483,13 @@ If the directory does not exist, create it (including parents).
 
 | Code | Meaning |
 |------|---------|
-| 0    | Success — all devices in scope succeeded (or no changes needed) |
+| 0    | Success — all devices in scope succeeded, no changes needed, or zero devices after filtering |
 | 1    | Partial success — some devices succeeded, some skipped/failed |
 | 2    | Total failure — all devices in scope failed |
 | 3    | Aborted — ad-hoc changes detected with `--stop-on-adhoc-changes` |
-| 4    | Fatal error — branch not found, repo corruption, non-linear history, lockfile conflict |
+| 4    | Fatal error — branch not found, repo corruption, non-linear history, lockfile conflict, all device URLs failed, branch diverged |
+
+Exit code reflects the **final state** across the entire run (all cursor steps combined).
 
 ---
 
@@ -405,23 +497,33 @@ If the directory does not exist, create it (including parents).
 
 | Scenario | Behavior |
 |---|---|
+| Invalid flag combination | Exit with error (code 4) |
 | Target branch doesn't exist | Exit with error (code 4) |
 | Current branch doesn't exist | Exit with error (code 4) |
+| Current-configs branch diverged | Exit with error (code 4) |
 | Non-linear history (cursor mode) | Exit with error (code 4) before contacting any devices |
-| Lockfile exists | Exit with error (code 4) |
-| Device URL unreachable | Warn, continue with empty/partial device map |
+| Cursor not ancestor of latest | Exit with error (code 4) |
+| Lockfile exists (no `--force`) | Exit with error (code 4), display PID/timestamp from lockfile |
+| All device URLs fail | Exit with error (code 4) |
+| Some device URLs fail | Warn, continue with partial device map |
 | Device not in registry | Skip device, log warning |
 | Device unreachable (connection failure) | Skip device, log error, continue batch |
 | Config apply failure | Skip device, log error, continue batch |
 | Post-apply config mismatch | Warn, commit as-is, next run picks up remainder |
+| Device not converged after single pass | Log as "not converged", move on |
 | Ad-hoc changes + `--stop-on-adhoc-changes` | Exit after reporting diffs (code 3) |
 | Git commit failure | Exit with error (code 4) |
 | All devices in batch fail | Continue to next batch (or cursor step) |
+| Zero devices after filtering | Exit with code 0 (nothing to do) |
 
-**Known limitation**: Between config retrieval (Connection 1) and config application
-(Connection 2), another operator could change the device. The delta may be computed
-against a stale config. The window is small and the post-apply verification will
-flag unexpected divergence.
+**Known limitations**:
+- Between config retrieval (Connection 1) and config application (Connection 2),
+  another operator could change the device. The delta may be computed against a
+  stale config. The window is small and the post-apply verification will flag
+  unexpected divergence.
+- When `--trust-current-configs` is used, `show_version` is unavailable. aycicdiff
+  cannot apply platform-specific default filtering; deltas may include unnecessary
+  commands that are already defaults on the target platform.
 
 ---
 
