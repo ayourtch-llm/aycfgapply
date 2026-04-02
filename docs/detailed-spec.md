@@ -101,6 +101,9 @@ Straightforward: the filename (minus `.cfg` extension) **is** the device serial 
 
 If a serial from a `.cfg` file is not found in the device registry, the device is skipped (unknown/unregistered). If a device has no IP (both `last_ipv4` and `last_ipv6` are None), it is skipped (unreachable).
 
+Files present in current-configs but absent from target-configs are **ignored** — no
+deletion, no warning. These represent devices no longer managed by the target repo.
+
 ### Concurrent run prevention
 On startup, create a lockfile `.aycfgapply.lock` in the current-configs repo directory.
 The lockfile contains the PID and timestamp of the process that created it. If the
@@ -109,9 +112,12 @@ lockfile already exists:
 - Exit with error (code 4)
 - Use `--force` to override a stale lockfile
 
-The lockfile is removed on normal exit and on SIGINT/SIGTERM (via signal handler).
-If the process is killed with SIGKILL or crashes, the lockfile remains — use `--force`
-to recover.
+The lockfile is removed on **all controlled exits** (exit codes 0-4), including early
+exits such as `--stop-on-adhoc-changes` (code 3) and fatal errors (code 4). Use a
+Drop guard or scope-based cleanup to ensure the lockfile is released regardless of
+which code path triggers the exit. The lockfile is also removed on SIGINT/SIGTERM
+(via signal handler). If the process is killed with SIGKILL or crashes, the lockfile
+remains — use `--force` to recover.
 
 ---
 
@@ -200,13 +206,17 @@ suboptimal for platform-specific defaults. This is a documented limitation.
       a. **Connect** via `CiscoIosConn::with_timeouts()` using resolved credentials.
          Address selection: prefer IPv6 (`last_ipv6`), fall back to IPv4 (`last_ipv4`).
          If `--prefer-ipv4` is set, reverse the preference.
-      b. Run `show running-config` — store raw output
+      b. Run `show running-config` — store raw output.
+         If the output is empty or contains no config content after normalization,
+         treat as a retrieval failure (log error, skip device).
       c. Run `show version` — cache output for later use by aycicdiff
       d. **Disconnect**
-      e. If connection fails → log error, skip this device, continue with others
+      e. If connection or retrieval fails → log error, skip this device, continue with others
 
 12. **Update current-configs repo**:
-    - For each device where we successfully retrieved config:
+    - For each device where we successfully retrieved config (note: "newly retrieved"
+      and "ad-hoc change detected" are mutually exclusive per device — a device without
+      a prior file has nothing to compare against):
       - If no `<serial>.cfg` exists at `current-latest-branch`:
         - Write the raw `show running-config` output as `<serial>.cfg`
         - Mark as "newly retrieved"
@@ -236,27 +246,32 @@ suboptimal for platform-specific defaults. This is a documented limitation.
          which now reflects any ad-hoc updates from Phase 1)
       c. Derive hostname: parse `hostname <name>` line from the pre-apply current config
          (from the repo); fall back to `Device.hostname` from registry if parsing fails
-      d. Call `aycicdiff::generate_delta()` or `generate_delta_with_rules()`:
+      d. **Validate target config**: if the target config is empty (0 bytes) or contains
+         no IOS config lines (e.g., no `hostname`, `interface`, or `version` lines),
+         log a warning (`"Empty or malformed target config for <serial>, skipping"`)
+         and skip this device. This prevents accidentally wiping a device with a
+         zero-byte or corrupted target file.
+      e. Call `aycicdiff::generate_delta()` or `generate_delta_with_rules()`:
          - `running_config` = current config (**raw** — aycicdiff handles its own parsing)
          - `target_config` = target config (**raw**)
          - `show_version` = cached output from Phase 1 (or None if `--trust-current-configs`)
          - `options` = DeltaOptions { rebuild_changed_interfaces, bounce_changed_interfaces }
-      e. If delta is empty → device already matches, skip
-      f. If `--interactive` (suppressed when `--dry-run`):
+      f. If delta is empty → device already matches, skip
+      g. If `--interactive` (suppressed when `--dry-run`):
          - Display the delta to stdout (interactive prompts are serialized, one at a time)
          - Prompt: `"Apply this change to <serial> [<hostname>] (<IP>)? [y/N]: "`
          - If not confirmed → skip this device
-      g. If `--changes-dir`: write the delta with metadata comments to
+      h. If `--changes-dir`: write the delta with metadata comments to
          `<changes-dir>/change-YYYYMMDD-HHMMSS.mmm-<serial>.txt`
-      h. If `--dry-run`: display delta, write change log (marked as dry run), skip application
-      i. **Connect** to device (new connection — address selection same as Phase 1)
-      j. **Apply the delta**:
+      i. If `--dry-run`: display delta, write change log (marked as dry run), skip application
+      j. **Connect** to device (new connection — address selection same as Phase 1)
+      k. **Apply the delta**:
          - Call `config_atomic(delta, safety)` where safety is `ChangeSafety::None`
            or `ChangeSafety::DelayedReload { minutes }` based on `--safety-reload`
-      k. **Retrieve post-change config**:
+      l. **Retrieve post-change config**:
          - Run `show running-config`
          - Store raw output as `<serial>.cfg` in current-configs
-      l. **Post-apply verification**:
+      m. **Post-apply verification**:
          - Normalize the post-change config (strip header, trailing `end`, trailing
            whitespace per line)
          - Normalize the target config (strip trailing `end` if present, trailing
@@ -264,8 +279,8 @@ suboptimal for platform-specific defaults. This is a documented limitation.
          - Compare the normalized versions (strict textual comparison)
          - If they don't match: log a warning (`"Post-apply config mismatch for <serial>"`)
          - The mismatched config is still committed; the next run will pick up the remaining diff
-      m. **Disconnect**
-      n. If connection or application fails → log error, **skip** this device, continue with next
+      n. **Disconnect**
+      o. If connection or application fails → log error, **skip** this device, continue with next
 
 15. **Commit batch results**:
     - After each batch, commit changed files in current-configs to `current-latest-branch`
@@ -294,11 +309,13 @@ suboptimal for platform-specific defaults. This is a documented limitation.
       to find the commit path (already validated as linear in step 7)
     - Find the next commit after cursor in chronological order (the commit whose
       parent is the current cursor position)
-    - If there are more commits:
+    - If there are more commits (next commit exists):
       a. Advance `target-cursor-branch` to the next commit
       b. **Re-run from step 9**: re-discover the target device universe at the new
          cursor position, recompute the change set (step 10), then execute Phase 1
          (steps 11-13) and Phase 2 (steps 14-16)
+    - If there are no more commits (cursor already equals latest): done, proceed
+      to Phase 4
 
 18. **Repeat** until `target-cursor-branch` equals `target-latest-branch`.
 
@@ -340,7 +357,8 @@ and trailing `end` line. This preserves the exact device output for audit purpos
 ### Normalization
 When comparing configs, the raw output is **normalized**:
 - Strip leading timestamp/header lines (everything before the first line starting
-  with `version ` or `service ` — note the trailing space to avoid substring matches)
+  with `version ` or `service ` — note the trailing space to avoid substring matches).
+  If neither marker is found, use the entire content as-is (no header stripping).
 - Strip trailing `end` line and any blank lines after it
 - Strip trailing whitespace from each line
 
@@ -431,8 +449,10 @@ Connection 1 runs. The tool exits before Phase 2 — no Connection 2.
 
 ## Batch Parallelism
 
-`--batch-size` controls both SSH parallelism and commit granularity. Within each
-batch of N devices, processing is **concurrent** (tokio tasks):
+`--batch-size` controls both SSH parallelism and commit granularity. Batches are
+formed **independently per phase** (the retrieval set and application set may differ
+in size, so batch groupings are not carried across phases). Within each batch of N
+devices, processing is **concurrent** (tokio tasks):
 - Phase 1: up to N connections opened in parallel, configs retrieved in parallel
 - Phase 2: delta computation runs in parallel; device connections and application
   happen concurrently across devices in the batch
