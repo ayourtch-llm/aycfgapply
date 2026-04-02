@@ -177,8 +177,9 @@ to recover.
     - The diff uses **blob OID comparison** (not content diff) for efficiency
     - For each `.cfg` file with a different blob OID, that device needs changes
     - Two named device sets are derived from the change set:
-      - **Retrieval set** (Phase 1): devices in the change set, or ALL reachable target
-        devices if `--check-all-devices`. These devices are contacted for config retrieval.
+      - **Retrieval set** (Phase 1): devices in the change set, or all devices in
+        the target device universe (step 9) if `--check-all-devices`. These devices
+        are contacted for config retrieval.
       - **Application set** (Phase 2): only devices in the change set. These devices
         receive delta application.
 
@@ -215,7 +216,10 @@ suboptimal for platform-specific defaults. This is a documented limitation.
           - If `--stop-on-adhoc-changes`: report differences and exit (exit code 3)
           - Else: update the file with raw output, mark as "ad-hoc change detected"
     - Commit newly retrieved configs (if any): `"Retrieve initial configs from devices: <device-list>"`
-    - Commit ad-hoc changes (if any): `"Record ad-hoc on-device changes: <device-list>"`
+    - If `--stop-on-adhoc-changes` and ad-hoc changes were detected: exit with code 3.
+      The "newly retrieved" commit above is **preserved** (already written). Ad-hoc
+      changes are **not committed**.
+    - Otherwise, commit ad-hoc changes (if any): `"Record ad-hoc on-device changes: <device-list>"`
     - Commits use the system git config for author/committer identity.
       If `user.name` / `user.email` are not configured, fall back to
       `aycfgapply` / `aycfgapply@localhost`.
@@ -292,7 +296,9 @@ suboptimal for platform-specific defaults. This is a documented limitation.
       parent is the current cursor position)
     - If there are more commits:
       a. Advance `target-cursor-branch` to the next commit
-      b. Go back to Phase 1 (re-sync current configs, compute new deltas for this commit's changes)
+      b. **Re-run from step 9**: re-discover the target device universe at the new
+         cursor position, recompute the change set (step 10), then execute Phase 1
+         (steps 11-13) and Phase 2 (steps 14-16)
 
 18. **Repeat** until `target-cursor-branch` equals `target-latest-branch`.
 
@@ -341,13 +347,15 @@ When comparing configs, the raw output is **normalized**:
 Leading whitespace (indentation) is **preserved** — it is semantically significant
 in IOS configs (denotes hierarchy).
 
-Blank-line-only differences (e.g., extra empty lines between sections) are ignored.
+After applying the above steps, **remove all blank lines** from both sides before
+comparison. This ensures blank-line-only differences (e.g., extra empty lines
+between sections) do not trigger false positives.
 
 ### Normalization for post-apply verification
 - **Device output (post-apply)**: strip header, strip trailing `end`, strip trailing whitespace per line
 - **Target config (from repo)**: strip trailing `end` if present, strip trailing whitespace per line
 
-Blank-line-only differences are ignored (consistent with ad-hoc detection).
+Remove all blank lines from both sides (consistent with ad-hoc detection).
 Both sides are then compared with textual equality after normalization.
 
 ### When normalization applies
@@ -434,9 +442,13 @@ Per-task gix access: each tokio task calls `.to_thread_local()` on the
 tree objects. Write operations (commits, ref updates) are serialized after
 the parallel phase completes.
 
-When `--interactive` is used, the confirmation prompts are serialized (one device
-at a time on stdin/stdout). Delta computation may still run in parallel, but the
-user is prompted sequentially before any application begins for that device.
+When `--interactive` is used, the execution order within a batch is:
+1. Compute deltas for all N devices in parallel (steps 14a-14e)
+2. Prompt the user sequentially for each device (step 14f), one at a time
+3. For confirmed devices, apply in parallel (steps 14i-14m)
+
+This way delta computation is fast, the user reviews each change before it goes
+out, and application proceeds concurrently for all confirmed devices.
 
 ---
 
