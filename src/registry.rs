@@ -26,8 +26,8 @@ pub fn convert_callhome_device(src: &aycallhome::Device) -> devices::Device {
 pub fn convert_device_map(
     src: IndexMap<String, aycallhome::Device>,
 ) -> IndexMap<String, devices::Device> {
-    src.iter()
-        .map(|(serial, d)| (serial.clone(), convert_callhome_device(d)))
+    src.into_iter()
+        .map(|(serial, d)| (serial, convert_callhome_device(&d)))
         .collect()
 }
 
