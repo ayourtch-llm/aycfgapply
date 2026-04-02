@@ -1,15 +1,14 @@
+use aycfgapply::cisco_connector;
 use aycfgapply::cli;
-use aycfgapply::connector;
 use aycfgapply::credentials;
-use aycfgapply::devices;
 use aycfgapply::exit_codes;
 use aycfgapply::git_ops;
 use aycfgapply::lockfile;
 use aycfgapply::orchestrator;
+use aycfgapply::registry;
 use aycfgapply::summary;
 
 use clap::Parser;
-use indexmap::IndexMap;
 use orchestrator::RunSummary;
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -84,14 +83,9 @@ async fn run_async() -> Result<(), (String, i32)> {
         .map_err(|e| (e.to_string(), exit_codes::EXIT_FATAL))?;
 
     // ── Step 8 (Phase 0): Load device registry ───────────────────────────────
-    // TODO: actual device registry loading requires aycallhome::try_load_devices_ordered
-    // which is a future dependency not yet available. For now we use an empty map;
-    // the orchestrator handles an empty device map gracefully (all devices skipped →
-    // exit code 0).
-    //
-    // When aycallhome is added as a dependency, replace this block with:
-    //   let device_map = load_device_registry(&cli.device_urls).await?;
-    let device_map: IndexMap<String, devices::Device> = IndexMap::new();
+    let device_map = registry::load_device_registry(&cli.device_urls)
+        .await
+        .map_err(|e| (e, exit_codes::EXIT_FATAL))?;
 
     // ── Build OrchestratorConfig from CLI args ────────────────────────────────
     let orch_config = orchestrator::OrchestratorConfig {
@@ -124,9 +118,7 @@ async fn run_async() -> Result<(), (String, i32)> {
     };
 
     // ── Run the orchestrator ──────────────────────────────────────────────────
-    // Use a no-op connector — the real SSH connector depends on ayclic which is
-    // a future dependency. When wired up, replace with the real connector.
-    let connector = connector::NoOpConnector;
+    let connector = cisco_connector::CiscoIosConnector;
     let orch_result = orchestrator::run_orchestrator(
         orch_config,
         &connector,

@@ -15,6 +15,7 @@ use aycfgapply::connector::{MockDeviceConnector, MockDeviceResponses};
 use aycfgapply::devices::Device;
 use aycfgapply::git_ops;
 use aycfgapply::orchestrator::{run_orchestrator, OrchestratorConfig};
+use aycfgapply::registry;
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -1161,5 +1162,58 @@ async fn test_e2e_serial_not_in_registry() {
     assert!(
         !summary.devices_failed.iter().any(|(s, _)| s == "FCW_UNKNOWN"),
         "FCW_UNKNOWN should not be in failed list"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: registry::load_device_registry wired into the orchestrator
+//
+// Verifies that the registry→orchestrator path works end-to-end:
+// load_device_registry([]) returns an empty map, which the orchestrator
+// handles gracefully (empty universe → all devices skipped → clean exit).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_registry_empty_urls_wires_into_orchestrator() {
+    // Step 1: load_device_registry with no URLs must return an empty map.
+    let device_map = registry::load_device_registry(&[])
+        .await
+        .expect("load_device_registry with empty URLs should succeed");
+    assert!(
+        device_map.is_empty(),
+        "empty URL list should yield empty device map"
+    );
+
+    // Step 2: feed that map into the orchestrator — it should succeed with an
+    // empty summary (no devices to process).
+    let target_td = TempDir::new().unwrap();
+    let current_td = TempDir::new().unwrap();
+
+    // Even with no devices the orchestrator still needs valid repos / branches.
+    setup_target_repo(target_td.path(), "main", &[("FCW1.cfg", &ios_cfg("FCW1"))]);
+    setup_current_repo(current_td.path(), "current", &[]);
+
+    let target_repo = open_ts_repo(target_td.path());
+    let current_repo = open_ts_repo(current_td.path());
+
+    let connector = build_mock_connector(HashMap::new());
+    let cfg = default_config(
+        target_td.path().to_path_buf(),
+        current_td.path().to_path_buf(),
+        "main",
+        "current",
+    );
+
+    let summary = run_orchestrator(cfg, &connector, device_map, &target_repo, &current_repo)
+        .await
+        .expect("orchestrator should succeed with empty device map");
+
+    assert!(
+        summary.devices_changed.is_empty(),
+        "no devices should be changed when registry is empty"
+    );
+    assert!(
+        summary.devices_failed.is_empty(),
+        "no devices should fail when registry is empty"
     );
 }
