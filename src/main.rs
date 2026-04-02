@@ -1,8 +1,11 @@
 mod cli;
+mod connector;
 mod credentials;
 mod devices;
 mod git_ops;
 mod lockfile;
+mod normalize;
+mod retrieval;
 
 use clap::Parser;
 use std::sync::OnceLock;
