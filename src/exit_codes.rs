@@ -29,8 +29,9 @@ pub const EXIT_FATAL: i32 = 4;
 ///
 /// Rules (in priority order):
 /// 1. `AdhocChangesDetected` error → EXIT_ADHOC_ABORT (3)
-/// 2. Any other error → EXIT_FATAL (4)
-/// 3. Zero devices in scope (changed + failed == 0) → EXIT_SUCCESS (0)
+/// 2. `EmptyUniverse` error → EXIT_SUCCESS (0) — nothing to do
+/// 3. Any other error → EXIT_FATAL (4)
+/// 4. Zero devices in scope (changed + failed == 0) → EXIT_SUCCESS (0)
 /// 4. All devices changed, none failed → EXIT_SUCCESS (0)
 /// 5. Some changed AND some failed → EXIT_PARTIAL (1)
 /// 6. None changed AND all failed → EXIT_TOTAL_FAILURE (2)
@@ -40,6 +41,8 @@ pub fn determine_exit_code(summary: &RunSummary, error: Option<&OrchestratorErro
     if let Some(err) = error {
         return match err {
             OrchestratorError::AdhocChangesDetected(_) => EXIT_ADHOC_ABORT,
+            // EmptyUniverse means filtering yielded nothing — nothing to do, exit 0.
+            OrchestratorError::EmptyUniverse => EXIT_SUCCESS,
             _ => EXIT_FATAL,
         };
     }
@@ -117,10 +120,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_universe_error_gives_exit_4() {
+    fn empty_universe_error_gives_exit_0() {
+        // Spec: zero devices after filtering → nothing to do → exit 0.
         let summary = make_summary(0, 0, 0);
         let err = OrchestratorError::EmptyUniverse;
-        assert_eq!(determine_exit_code(&summary, Some(&err)), EXIT_FATAL);
+        assert_eq!(determine_exit_code(&summary, Some(&err)), EXIT_SUCCESS);
     }
 
     // ------------------------------------------------------------------

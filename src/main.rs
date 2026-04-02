@@ -16,6 +16,7 @@ mod summary;
 use clap::Parser;
 use indexmap::IndexMap;
 use orchestrator::RunSummary;
+use std::io::Write as _;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::info;
@@ -37,14 +38,17 @@ fn init_tracing(log_level: &cli::LogLevel) {
 
 /// Register a Ctrl-C / SIGTERM handler that removes the lockfile then exits.
 fn register_signal_handler() {
-    ctrlc::set_handler(move || {
+    if let Err(e) = ctrlc::set_handler(move || {
         if let Some(path) = LOCK_PATH.get() {
             let _ = std::fs::remove_file(path);
         }
         eprintln!("Interrupted, cleaning up...");
         std::process::exit(130);
-    })
-    .expect("Failed to register signal handler");
+    }) {
+        // Log but do not panic — a duplicate registration (e.g. in tests) must
+        // not bring down the process.
+        eprintln!("Warning: could not register signal handler: {e}");
+    }
 }
 
 /// Async inner function so we can use `.await` with the orchestrator.
@@ -145,14 +149,18 @@ async fn run_async() -> Result<(), (String, i32)> {
             exit_codes::determine_exit_code(run_summary, None)
         }
         Err(orch_err) => {
-            // On AdhocChangesDetected we still want to show a summary.
-            // For other errors we just report and exit.
+            // On AdhocChangesDetected print whatever partial summary is available
+            // (use a default since the error carries only serials, not a RunSummary).
+            // For other errors just report and exit.
             match orch_err {
                 orchestrator::OrchestratorError::AdhocChangesDetected(serials) => {
                     eprintln!(
                         "Stopping: ad-hoc changes detected on: {}",
                         serials.join(", ")
                     );
+                    // Print a default summary so callers always get structured output.
+                    let summary_text = summary::format_summary(&RunSummary::default());
+                    print!("{summary_text}");
                 }
                 _ => {
                     eprintln!("Fatal error: {orch_err}");
@@ -161,6 +169,10 @@ async fn run_async() -> Result<(), (String, i32)> {
             exit_codes::determine_exit_code(&RunSummary::default(), Some(orch_err))
         }
     };
+
+    // Flush stdout before releasing the lock and exiting to ensure summary output
+    // is not truncated when stdout is piped.
+    let _ = std::io::stdout().flush();
 
     // `lock` is dropped here, removing the lockfile before process::exit is called.
     drop(lock);
@@ -183,6 +195,7 @@ fn main() {
         if !msg.is_empty() {
             eprintln!("Error: {msg}");
         }
+        let _ = std::io::stdout().flush();
         std::process::exit(code);
     }
 }
